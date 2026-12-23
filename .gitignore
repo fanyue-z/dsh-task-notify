@@ -1,0 +1,15 @@
+# dependencies / build output
+node_modules/
+dist/
+*.tgz
+
+# local runtime data / logs
+data/
+tmp/
+*.log
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
