@@ -157,7 +157,7 @@ const unregister = window.dshTaskNotify.registerWaitingAdapter({
 
 ## 安装与更新
 
-> v0.2.0 目前在隔离工作副本（`隔离工作副本`，分支 `feat/v2-collapse`）中实现与自测，尚未合并到已安装的 `本地开发目录`（仍为 v0.1.6）。请勿直接把本目录当作已安装插件使用；待用户确认后由维护者发布。
+> v0.2.0 已并入 `main`（提交 `8f82392`）并安装到本机 DSH profile。修改插件后在 DSH 窗口按 `Ctrl+R` 重载即可生效。
 
 安装到 profile 时，在 DSH 的插件管理里安装本地包并启用；修改 `lib/client.js` 后在 DSH 窗口按 `Ctrl+R` 重载即可生效；卸载即在插件管理中移除 `dsh-task-notify` 并重载。
 
@@ -174,7 +174,7 @@ node --test test/engine.test.cjs
 ```
 
 - 自动化测试覆盖：v0.1.6 原有 26 个场景全部保留；v2 新增 42 个场景（共 68 个）——24 个功能场景：三类卡 60 秒自动折叠（含 59,999/60,000 ms 边界）、折叠条内容/尺寸/CSS/无障碍/减少动效/窄屏、主操作与展开/关闭阻止冒泡并保持与完整卡同动作、手动折叠保持折叠、展开放弃旧计时并重置 60 秒、设置开关（默认开、持久化、关闭不折叠且自动折叠的卡恢复、手动折叠保留、重新开启重新计时）、关闭/已读/会话移除/引擎销毁清理计时器与系统通知、失焦→聚焦与 `visibilitychange` 自动收起（190 ms 淡出与减少动效直切、仅离开后返回才收起、失焦期间新卡一并收起、不标记已读/不改会话状态、`safeClose` 容错）、核心 `pendingInteraction` 最高优先级与通用文案、自定义非 AgentTeams 适配器注册/校验/非法描述符拒绝/分类/清卡、适配器 signal 缺失/超时/超大/畸形/unknown fail-open、ETag/304 省流与门控无条件读取、快速轮询/发现轮询/失败退避/合并 in-flight/隐藏暂停与可见补探/无活动不轮询、核心与适配器不重复弹、多会话隔离、同一请求键去重、新请求键再提醒、自动收起后同一信号不立即重弹而新计划可再提醒；以及 18 个复审修补回归场景：同页 iframe 失焦不算离开、`304` 重放与核心抢占/新回合/注销/会话移除后的世代失效、在途过期 `304` 被丢弃、注销仍 busy 的适配器后 fail-open 交付、会话移除清理状态与 validator 且空闲重现不轮询、移除时丢弃旧延迟异常、连续 3 次失败降级并交付延迟异常后转回发现轮询、unknown 不清展示中的确认卡、分块超大响应立即 cancel+abort 且从不调用 `text()/json()`、伪造小 `Content-Length` 仍按实际字节截断、8 种非法/超限 `Content-Length` 零读取拒绝并取消未读响应体+abort、跨分块 UTF-8 正确解码分类、停滞 reader 超时 cancel+abort 并按 `unknown` fail-open、注销适配器清理已消化键与 validator 且重新注册同一 id 后同一 `requestKey` 可再次提醒、常规状态发布会话列表刷新不缩短失败退避（验证 3 s 与 6 s 档）；以及 4 个“陈旧观测不覆盖新观测”回归场景：在途旧 `idle` 200 不释放较新 `busy` 门控的延迟完成且旧 validator 被作废、在途旧 `idle` 304 被丢弃且不重放旧确认、旧 `busy` 门控晚到不能回滚较新 `idle` 且完成只交付一次、启动/重连基线晚到的旧 `busy` 不能重启快速轮询或干扰较新 `idle`（4 个场景均已对照修复前代码确认会失败）。
-- v0.1.6 在 DSH Desktop 0.3.0-rc.4 上做过真机实测（三类卡/系统通知/设置预览/品牌条）；v0.2.0 的折叠条视觉与自动收起已在独立浏览器原型中验证。v0.2.0 的自动化证据分为两层：①上述引擎行为单测（本提交 68 场景全过、`node --check lib/client.js` 通过，包含 R7 的“陈旧观测不覆盖新观测”回归）；②独立 QA 在隔离 Edge/Chromium headless 契约宿主上对更早提交 `296cf26` 跑过的 E2E：20 用例中 16 PASS / 3 FAIL / 1 SKIP，断言 74/77 通过，v2 需求硬校验 3/3，`v2-fold-after-60s` 真 DOM/CSS 通过。该 E2E 的 3 个 FAIL 是 t4 基线仍按 v0.1.6 旧契约写死的预期过时（F1 `settings-preview` 仍期望 3 个开关；F2 `preferences-persistence` 精确匹配旧偏好对象；F3 `agentteams-watcher-terminals` 的终态清卡耗时约 1.4 s，低于旧 3 s 轮询下界，而 v2 fast 探测周期为 1.5 s，功能断言均通过）；1 个 SKIP 是 `focus-return-headed`（headless 无真实焦点事件，需 headed 或人工验证）。**该 E2E 与 `qa/v2-verification.md` 的原始结论只覆盖 `296cf26`；`76bf1a0`（R1–R5 修复）和本轮 R7 修复尚未重跑真机 E2E**，因此本提交不宣称真机 E2E 全绿；R7 并发修复目前证据为引擎回归（4 个新场景在修复前代码均失败、修复后全部通过），R1 iframe 失焦、R5 分块流式读取等变更的真实浏览器/DSH 复验仍待后续 QA。
+- v0.2.0 于 2026-12-23 完成合并安装后的验收：`node --check lib/client.js` 通过，引擎行为单测 **68 场景全过**；在隔离 Edge/Chromium headless 契约宿主上对已安装目录跑完整 E2E，**20 用例 19 PASS / 0 FAIL / 1 SKIP、断言 95/95**，唯一 SKIP 为 `focus-return-headed`（headless 无真实焦点事件）。真实 DSH Desktop 0.3.0-rc.4 中按 `Ctrl+R` 后确认加载 0.2.0：设置页显示 4 个开关与三类预览，点击「结束」预览后卡片在真实墙钟 60 秒自动折叠为紧凑条（+67 秒时已折叠并可见）。真实焦点丢失→返回的自动收起、headed 动画、真实 Windows 系统通知/提示音与真实会话/AgentTeams 回调仍由引擎单测与隔离契约宿主覆盖，未在真实桌面完整手测。验收截图与集成记录保存在独立的本地验收目录，不随仓库发布。
 
 ## 结构
 
@@ -217,7 +217,7 @@ node --test test/engine.test.cjs
 - 适配器探测依赖宿主页面可直接 `fetch` 同源路由且插件路由不要求额外权限/令牌；若接口返回 401/403/404 或非预期 schema，按 `unknown` fail-open（不会误抑制或清卡，但该适配器也不会产生提醒）。
 - AgentTeams 适配器依赖 `@nanmicoder/dsh-agent-teams` 的状态接口和字段（`phase`、`planReviewState`、`members`、`tasks`、`runtimeControl`、`halted`）。若第三方插件升级后改变这些字段或路由，分类会落到 `unknown`/`idle`，提醒回退到普通行为，需要同步更新内置 `agent-teams` 描述符的 `classify`。
 - 折叠状态不持久化；窄屏下折叠条仍保留全部文字按钮，极窄视口（<330 px）仅隐藏次要展开箭头（整条仍可展开），如果宽度不足以放下全部内容，会话名以省略号截断（完整名称在悬停 title 中）。
-- v0.2.0 尚未在真实 DSH 桌面窗口与 `file://` 之外的打包环境中实测折叠条像素效果；现有证据为引擎单测、独立浏览器原型验证，以及隔离 headless Edge 对 `296cf26` 的 E2E（16 PASS / 3 FAIL / 1 SKIP，FAIL 为旧预期过时，headed 焦点用例未跑）。`76bf1a0` 与本提交尚未重跑 E2E；真实 DSH 窗口、真实系统通知/提示音、headed 回焦动画仍待人工或后续真机验证，`qa/v2-verification.md` 已加注覆盖边界。
+- v0.2.0 已在真实 DSH 桌面窗口验证加载、设置 4 开关、预览及真实墙钟 60 秒自动折叠（+67 秒观察），但「失焦后返回自动收起」仍只有自动化（引擎与模拟宿主）证据，headed 焦点用例未在真实桌面跑；真实 Windows 系统通知/提示音、减少动效切换与多窗口不跨渲染器去重亦未手测。
 
 ## 图标与许可
 
