@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-notify",
-  "version": "0.1.6",
+  "version": "0.2.0",
   "private": true,
   "icon": "./icon.svg",
   "description": "Task reminders for DSH (任务提醒) — distinct popups for ended turns, confirmations you need to handle, and failed runs, with optional Windows notifications and sound cues.",

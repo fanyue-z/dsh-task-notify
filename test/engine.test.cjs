@@ -18,6 +18,64 @@ const assert = require('node:assert/strict')
 const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'lib', 'client.js'), 'utf8')
 
 function createHarness(options = {}) {
+  // ---- optional virtual clock (v2 collapse / polling tests) ----------------
+  // With fakeTimers:true the plugin's setTimeout/clearTimeout/Date.now are a
+  // manual clock, so 60s folding and 1.5s polling can be tested without waiting.
+  const fake = !!options.fakeTimers
+  const clock = {
+    now: typeof options.startTime === 'number' ? options.startTime : 1700000000000,
+    seq: 1,
+    timers: new Map(),
+  }
+  function fakeSetTimeout(fn, delay, ...args) {
+    const id = clock.seq++
+    clock.timers.set(id, { id, fn, args, at: clock.now + Math.max(0, Number(delay) || 0) })
+    return id
+  }
+  function fakeClearTimeout(id) { clock.timers.delete(id) }
+  function advance(ms) {
+    if (!fake) throw new Error('advance() needs createHarness({ fakeTimers: true })')
+    const target = clock.now + Math.max(0, Number(ms) || 0)
+    let guard = 0
+    for (;;) {
+      let next = null
+      for (const t of clock.timers.values()) {
+        if (t.at > target) continue
+        if (!next || t.at < next.at || (t.at === next.at && t.id < next.id)) next = t
+      }
+      if (!next) break
+      clock.timers.delete(next.id)
+      clock.now = next.at
+      next.fn(...next.args)
+      if (++guard > 100000) throw new Error('fake timer loop')
+    }
+    clock.now = target
+  }
+
+  // ---- event targets (window blur/focus, document visibilitychange) --------
+  function makeEventTarget() {
+    const map = new Map()
+    return {
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, new Set())
+        map.get(type).add(fn)
+      },
+      removeEventListener(type, fn) {
+        const s = map.get(type)
+        if (s) s.delete(fn)
+      },
+      dispatch(type, evt) {
+        for (const fn of Array.from(map.get(type) || [])) fn(evt || { type })
+      },
+      listenerCount(type) { return (map.get(type) || new Set()).size },
+    }
+  }
+  const winEvents = makeEventTarget()
+  const docEvents = makeEventTarget()
+  let windowFocused = options.focused !== false
+  let visibility = 'visible'
+  let reducedMotion = !!options.reducedMotion
+
   const notifications = []
   class NotificationMock {
     constructor(title, opts) {
@@ -83,6 +141,14 @@ function createHarness(options = {}) {
     flush(listSubs)
   }
 
+  // v2: session switch/removal. Drops the session from the list snapshot and
+  // re-publishes so the engine can clean reminders, timers and pollers.
+  function removeSession(id) {
+    list.ids = list.ids.filter((x) => x !== id)
+    delete list.byId[id]
+    flush(listSubs)
+  }
+
   // Mirrors DSH's publishStatus: unread/failed are false for the focused main view.
   function setStatus(id, patch) {
     const cur = statusMap.get(id) || {
@@ -130,15 +196,23 @@ function createHarness(options = {}) {
 
   const windowMock = {
     __ModuleLoader__: { load(def) { windowMock.def = def } },
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) { winEvents.addEventListener(type, fn) },
+    removeEventListener(type, fn) { winEvents.removeEventListener(type, fn) },
     focus() {},
+    matchMedia(query) {
+      return {
+        matches: reducedMotion && /prefers-reduced-motion/.test(String(query)),
+        media: String(query),
+        addEventListener() {},
+        removeEventListener() {},
+      }
+    },
   }
   const documentMock = {
-    visibilityState: 'visible',
-    hasFocus: () => true,
-    addEventListener() {},
-    removeEventListener() {},
+    get visibilityState() { return visibility },
+    hasFocus: () => windowFocused,
+    addEventListener(type, fn) { docEvents.addEventListener(type, fn) },
+    removeEventListener(type, fn) { docEvents.removeEventListener(type, fn) },
     createElement: () => ({}),
   }
   const ReactMock = {
@@ -149,25 +223,28 @@ function createHarness(options = {}) {
     useEffect() {},
   }
 
+  const localStorageMock = {
+    store: options.storage ? Object.assign({}, options.storage) : {},
+    getItem(k) { return Object.prototype.hasOwnProperty.call(this.store, k) ? this.store[k] : null },
+    setItem(k, v) { this.store[k] = String(v) },
+  }
   const sandbox = {
     window: windowMock,
     document: documentMock,
     navigator: { language: 'zh-CN' },
-    localStorage: {
-      store: {},
-      getItem(k) { return Object.prototype.hasOwnProperty.call(this.store, k) ? this.store[k] : null },
-      setItem(k, v) { this.store[k] = String(v) },
-    },
+    localStorage: localStorageMock,
     Notification: NotificationMock,
     console,
     setInterval,
     clearInterval,
-    setTimeout,
-    clearTimeout,
+    setTimeout: fake ? fakeSetTimeout : setTimeout,
+    clearTimeout: fake ? fakeClearTimeout : clearTimeout,
     AbortController,
+    TextEncoder,
   }
   if (typeof options.fetch === 'function') sandbox.fetch = options.fetch
-  if (typeof options.now === 'function') sandbox.Date = { now: options.now }
+  if (fake) sandbox.Date = { now: () => clock.now }
+  else if (typeof options.now === 'function') sandbox.Date = { now: options.now }
   vm.createContext(sandbox)
   vm.runInContext(SOURCE, sandbox, { filename: 'dsh-task-notify/lib/client.js' })
   const factory = windowMock.def.factory
@@ -195,11 +272,34 @@ function createHarness(options = {}) {
 
   function ofType(type) { return toasts().filter((t) => t.type === type) }
   function close() { if (typeof dispose === 'function') dispose() }
+  function blurWindow() {
+    windowFocused = false
+    winEvents.dispatch('blur', { type: 'blur' })
+  }
+  function focusWindow() {
+    windowFocused = true
+    winEvents.dispatch('focus', { type: 'focus' })
+  }
+  function hidePage() {
+    visibility = 'hidden'
+    docEvents.dispatch('visibilitychange', { type: 'visibilitychange' })
+  }
+  function showPage() {
+    visibility = 'visible'
+    docEvents.dispatch('visibilitychange', { type: 'visibilitychange' })
+  }
+  function setReducedMotion(v) { reducedMotion = !!v }
+  function now() { return fake ? clock.now : Date.now() }
 
   return {
-    addSession, setStatus, setReading, setReady, toasts, ofType, notifications,
+    addSession, removeSession, setStatus, setReading, setReady, toasts, ofType, notifications,
     reading, close, slots, opened, statusSnapshot: () => statusMap,
     notificationClass: NotificationMock,
+    window: windowMock, document: documentMock, localStorage: localStorageMock,
+    blurWindow, focusWindow, hidePage, showPage, setReducedMotion, advance, now,
+    fakeTimers: fake,
+    pendingTimers: () => clock.timers.size,
+    listenerCounts: () => ({ win: winEvents, doc: docEvents }),
   }
 }
 
@@ -223,7 +323,8 @@ async function astep(name, fn) {
     results.push('PASS ' + name)
   } catch (err) {
     failedCount += 1
-    results.push('FAIL ' + name + ' :: ' + err.message)
+    const where = String(err.stack || '').split('\n').find((line) => line.indexOf('engine.test.cjs') !== -1)
+    results.push('FAIL ' + name + ' :: ' + err.message + (where ? ' [' + where.trim() + ']' : ''))
   }
 }
 
@@ -1084,6 +1185,1453 @@ const TEAM_REVIEW_B = {
     h.close()
   })
 
+  // >>> V2 TESTS BEGIN
+
+  // ============================================================ v2 helpers
+  // React is mocked by the harness: components are plain functions returning
+  // element trees. Expanding the overlay tree gives us the real DOM-like nodes
+  // (with className/aria/onClick) exactly as a browser would receive them.
+  function v2Expanded(node) {
+    if (node === null || node === undefined || node === false) return node
+    if (Array.isArray(node)) return node.map(v2Expanded)
+    if (typeof node !== 'object') return node
+    if (typeof node.type === 'function') return v2Expanded(node.type(node.props || {}))
+    const props = node.props || {}
+    if (props.children === undefined) return node
+    const children = Array.isArray(props.children) ? props.children.map(v2Expanded) : v2Expanded(props.children)
+    return Object.assign({}, node, { props: Object.assign({}, props, { children }) })
+  }
+  function v2Render(h, slotName) {
+    const fn = h.slots[slotName]
+    assert.equal(typeof fn, 'function', 'slot registered: ' + slotName)
+    return v2Expanded(fn())
+  }
+  function v2Collect(node, pred, out = []) {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) { for (const n of node) v2Collect(n, pred, out); return out }
+    if (pred(node)) out.push(node)
+    if (node.props && node.props.children !== undefined) v2Collect(node.props.children, pred, out)
+    return out
+  }
+  function v2First(node, pred) { return v2Collect(node, pred)[0] || null }
+  function v2Classes(node) { return String((node && node.props && node.props.className) || '').split(/\s+/).filter(Boolean) }
+  function v2HasClass(node, cls) { return v2Classes(node).includes(cls) }
+  function v2Text(node) {
+    if (node === null || node === undefined || node === false || node === true) return ''
+    if (Array.isArray(node)) return node.map(v2Text).join('')
+    if (typeof node !== 'object') return String(node)
+    return v2Text(node.props ? node.props.children : '')
+  }
+  function v2Root(h, t) {
+    // The overlay mounts <ReminderCard t={toast}/>; expand that component to
+    // obtain the card's root DOM node (class dtn-card, aria-*, onClick...).
+    const tree = h.slots['shell.overlay']()
+    const comp = v2First(tree, (n) => n.props && n.props.t && n.props.t.id === t.id)
+    assert.ok(comp, 'card component rendered for ' + t.type)
+    const root = v2Expanded(comp)
+    assert.ok(v2HasClass(root, 'dtn-card'), 'card root rendered for ' + t.type)
+    return root
+  }
+  function v2OverlayCss(h) {
+    return String(v2First(v2Render(h, 'shell.overlay'), (n) => n.type === 'style').props.children)
+  }
+  function v2Click(node) {
+    const ev = { stopped: false, stopPropagation() { this.stopped = true } }
+    node.props.onClick(ev)
+    return ev
+  }
+  function v2Switch(h, label) {
+    const tree = v2Render(h, 'settings.general.group.notifications.item')
+    return v2First(tree, (n) => n.type === 'button' && v2HasClass(n, 'dtn-switch') && n.props['aria-label'] === label) || null
+  }
+
+  // ========================================================== v2 auto-collapse
+  await astep('v2 collapse: all three reminder types fold into the Scheme A bar exactly 60s after appearing', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('A', { title: '会话甲' })
+    h.addSession('B', { title: '会话乙' })
+    h.addSession('C', { title: '会话丙' })
+    runComplete(h, 'A')
+    runComplete(h, 'B', true)
+    h.setStatus('C', { pendingInteraction: { kind: 'question', key: 'q-collapse', questions: [{ question: '是否继续？' }] } })
+    assert.equal(h.toasts().length, 3, 'three reminders on screen')
+    const created = h.now()
+    const types = {
+      done: { word: '运行结束', action: '查看会话', title: '会话甲' },
+      error: { word: '运行异常', action: '查看原因', title: '会话乙' },
+      confirm: { word: '需要确认', action: '去确认', title: '会话丙' },
+    }
+    for (const type of Object.keys(types)) {
+      const t = h.ofType(type)[0]
+      assert.equal(t.collapsed, false)
+      assert.ok(!t.demo)
+      const root = v2Root(h, t)
+      assert.ok(v2HasClass(root, 'dtn-card-' + type))
+      assert.equal(root.props['aria-expanded'], 'true')
+      assert.equal(root.props['aria-label'], undefined)
+    }
+    h.advance(59999)
+    for (const type of Object.keys(types)) assert.equal(h.ofType(type)[0].collapsed, false, type + ' still expanded before 60s')
+    h.advance(1)
+    for (const type of Object.keys(types)) {
+      const spec = types[type]
+      const t = h.ofType(type)[0]
+      assert.equal(t.collapsed, true, type + ' auto-collapsed at 60000ms')
+      assert.equal(t.createdAt, created)
+      const root = v2Root(h, t)
+      assert.ok(v2HasClass(root, 'dtn-collapsed'), type + ' root carries dtn-collapsed')
+      assert.equal(root.props['aria-expanded'], 'false')
+      assert.ok(String(root.props['aria-label']).indexOf(spec.word) !== -1 && String(root.props['aria-label']).indexOf(spec.title) !== -1, 'collapsed aria-label names state and session')
+      // compact face content: brand mark, type badge, status word, session, action
+      const mini = v2First(root, (n) => v2HasClass(n, 'dtn-mini'))
+      assert.ok(mini, 'mini strip exists')
+      const brand = v2First(root, (n) => v2HasClass(n, 'dtn-mini-brand'))
+      assert.equal(brand.props.role, 'img')
+      assert.equal(brand.props['aria-label'], 'DeepSeek Harness')
+      const badge = v2First(root, (n) => v2HasClass(n, 'dtn-mini-badge'))
+      assert.ok(v2Collect(badge, (n) => n.type === 'svg').length === 1, 'type icon present')
+      assert.equal(v2Text(v2First(root, (n) => v2HasClass(n, 'dtn-mini-word'))), spec.word)
+      const title = v2First(root, (n) => v2HasClass(n, 'dtn-mini-title'))
+      assert.equal(v2Text(title), spec.title)
+      assert.equal(title.props.title, spec.title)
+      const act = v2First(root, (n) => v2HasClass(n, 'dtn-mini-act'))
+      assert.ok(v2HasClass(act, 'dtn-ma-' + type))
+      assert.equal(v2Text(act), spec.action)
+      assert.equal(act.props['aria-label'], spec.action)
+      assert.equal(typeof act.props.onClick, 'function')
+      assert.equal(v2First(root, (n) => v2HasClass(n, 'dtn-mini-expand')).props['aria-label'], '展开完整卡片')
+      assert.equal(v2First(root, (n) => v2HasClass(n, 'dtn-mini-close')).props['aria-label'], '关闭提醒')
+      // expanded face keeps the manual fold entry (hidden by CSS only)
+      assert.ok(v2First(root, (n) => v2HasClass(n, 'dtn-collapse')))
+      assert.ok(v2First(root, (n) => v2HasClass(n, 'dtn-brand')))
+      // collapsed state must not trigger a removal timer or drop OS notifications
+      assert.ok(!t.leaving)
+    }
+    assert.equal(h.pendingTimers(), 0, 'no timers remain once every card folded')
+    assert.equal(h.notifications.length, 3, 'folding never closes system notifications')
+    assert.ok(h.notifications.every((n) => n.closed === false))
+    // CSS contract: ~360x46 strip, compact face switching, responsive + reduced motion + theme vars
+    const css = v2OverlayCss(h)
+    assert.ok(/\.dtn-card\{[^}]*width:360px;height:208px;max-width:100%/.test(css), 'expanded card keeps 360px width and max-width guard')
+    assert.ok(/\.dtn-card\.dtn-collapsed\{height:46px;padding:0;\}/.test(css), 'collapsed card is 46px tall')
+    assert.ok(/\.dtn-mini\{display:none;[^}]*align-items:center;gap:8px;height:100%;width:100%;box-sizing:border-box/.test(css), 'mini bar lays out as one compact row')
+    assert.ok(/\.dtn-card\.dtn-collapsed \.dtn-mini\{display:flex;\}/.test(css))
+    assert.ok(/\.dtn-card\.dtn-collapsed \.dtn-brand,\s*\.dtn-card\.dtn-collapsed \.dtn-head,\s*\.dtn-card\.dtn-collapsed \.dtn-foot\{display:none;\}/.test(css))
+    assert.ok(/\.dtn-mini-title\{flex:1 1 auto;min-width:0;[^}]*white-space:nowrap;overflow:hidden;text-overflow:ellipsis;/.test(css), 'long session names truncate instead of overflowing')
+    assert.ok(/\.dtn-mini-word\{[^}]*white-space:nowrap;/.test(css), 'status word never wraps')
+    assert.ok(/\.dtn-mini-act\{[^}]*white-space:nowrap;/.test(css), 'action never wraps')
+    assert.ok(/@media \(max-width:330px\)\{[\s\S]*?\.dtn-mini-expand\{display:none;\}/.test(css), 'narrow viewport drops the secondary expand button')
+    assert.ok(/@media \(prefers-reduced-motion: reduce\)\{[\s\S]*?\.dtn-card\{animation:none !important;transition:none !important;\}/.test(css))
+    assert.ok(/\.dtn-action,\.dtn-arrow,\.dtn-read,\.dtn-close,\.dtn-collapse,\.dtn-mini-btn,\.dtn-mini-act\{transition:none;\}/.test(css))
+    assert.ok(css.indexOf('--dsw-alias-label-primary') !== -1 && css.indexOf('--dsw-alias-brand-primary') !== -1, 'light/dark theme variables are reused')
+    h.close()
+  })
+
+  await astep('v2 collapse: mini action/expand/close stop propagation and match the full-card actions', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('M1', { title: '会话M1' })
+    h.addSession('M2', { title: '会话M2' })
+    h.addSession('M3', { title: '会话M3' })
+    runComplete(h, 'M1')
+    runComplete(h, 'M2', true)
+    h.setStatus('M3', { pendingInteraction: { kind: 'approval', key: 'ap1', toolName: 'shell', displayReason: '运行命令' } })
+    h.advance(60000)
+    // done -> primary action removes the reminder and opens that session
+    let act = v2First(v2Root(h, h.ofType('done')[0]), (n) => v2HasClass(n, 'dtn-mini-act'))
+    let ev = v2Click(act)
+    assert.equal(ev.stopped, true, 'mini action stops propagation')
+    assert.equal(h.ofType('done').length, 0)
+    assert.deepEqual(h.opened, ['M1'])
+    // error -> same primary action contract
+    act = v2First(v2Root(h, h.ofType('error')[0]), (n) => v2HasClass(n, 'dtn-mini-act'))
+    ev = v2Click(act)
+    assert.equal(ev.stopped, true)
+    assert.equal(h.ofType('error').length, 0)
+    assert.deepEqual(h.opened, ['M1', 'M2'])
+    // confirm -> opens the session only; never resolves/marks the interaction
+    const before = h.statusSnapshot().get('M3')
+    const readingBefore = JSON.parse(JSON.stringify(h.reading.items))
+    const statusBefore = Array.from(h.statusSnapshot().entries()).map((e) => [e[0], Object.assign({}, e[1])])
+    act = v2First(v2Root(h, h.ofType('confirm')[0]), (n) => v2HasClass(n, 'dtn-mini-act'))
+    ev = v2Click(act)
+    assert.equal(ev.stopped, true)
+    assert.equal(h.ofType('confirm').length, 0)
+    assert.deepEqual(h.opened, ['M1', 'M2', 'M3'])
+    assert.equal(h.statusSnapshot().get('M3').pendingInteraction.key, 'ap1', 'action never resolves the pending interaction')
+    assert.equal(before.pendingInteraction.key, 'ap1')
+    assert.deepEqual(h.reading.items, readingBefore, 'actions never mark DSH sessions read')
+    assert.deepEqual(Array.from(h.statusSnapshot().entries()).map((e) => [e[0], Object.assign({}, e[1])]), statusBefore, 'actions never change DSH session status')
+    assert.equal(h.pendingTimers(), 0)
+    h.close()
+  })
+
+  await astep('v2 collapse: manual fold stays folded; expand resets the 60s timer; close clears timers', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('D', { title: '会话丁' })
+    runComplete(h, 'D')
+    h.advance(60000)
+    let t = h.ofType('done')[0]
+    assert.equal(t.collapsed, true, 'auto-folded first')
+    // expand through the mini expand button: stops propagation and is expanded again
+    let expandBtn = v2First(v2Root(h, t), (n) => v2HasClass(n, 'dtn-mini-expand'))
+    let ev = v2Click(expandBtn)
+    assert.equal(ev.stopped, true)
+    assert.equal(h.ofType('done')[0].collapsed, false, 'expand button restores the full card')
+    // timer restarted from the expansion instant: exactly 60s from now
+    h.advance(59999)
+    assert.equal(h.ofType('done')[0].collapsed, false, 'not folded early after expanding')
+    h.advance(1)
+    assert.equal(h.ofType('done')[0].collapsed, true, 'folds 60s after the manual expand')
+    // clicking the collapsed bar expands it too (timer restarts again)
+    t = h.ofType('done')[0]
+    const root = v2Root(h, t)
+    ev = v2Click(root)
+    assert.equal(h.ofType('done')[0].collapsed, false, 'clicking the collapsed bar expands it')
+    assert.equal(h.ofType('done').length, 1, 'clicking a collapsed bar must not run the primary action')
+    assert.deepEqual(h.opened, [])
+    // manual fold from the full card: button stops propagation, card folds and stays folded
+    const fullRoot = v2Root(h, h.ofType('done')[0])
+    const foldBtn = v2First(fullRoot, (n) => v2HasClass(n, 'dtn-collapse'))
+    assert.equal(foldBtn.props['aria-label'], '手动折叠（保持折叠，不再自动展开）')
+    ev = v2Click(foldBtn)
+    assert.equal(ev.stopped, true)
+    assert.equal(h.ofType('done')[0].collapsed, true, 'manual fold collapses immediately')
+    assert.equal(h.ofType('done').length, 1, 'manual fold is not a primary action')
+    assert.deepEqual(h.opened, [])
+    h.advance(600000)
+    assert.equal(h.ofType('done').length, 1, 'manually folded card never auto-expands or disappears')
+    assert.equal(h.ofType('done')[0].collapsed, true, 'manually folded card stays folded')
+    // keyboard: Enter on the collapsed card expands; Enter on the full card runs the primary action
+    let kt = h.ofType('done')[0]
+    const kroot = v2Root(h, kt)
+    let prevented = false
+    kroot.props.onKeyDown({ key: 'Enter', target: kroot, currentTarget: kroot, preventDefault() { prevented = true } })
+    assert.equal(prevented, true)
+    assert.equal(h.ofType('done')[0].collapsed, false, 'Enter on collapsed bar expands')
+    // inner controls own their keys: a bubbling Enter from a button is ignored
+    const foldBtn2 = v2First(v2Root(h, h.ofType('done')[0]), (n) => v2HasClass(n, 'dtn-collapse'))
+    h.ofType('done')[0]
+    const innerEv = { key: 'Enter', target: foldBtn2, currentTarget: kroot, preventDefault() { throw new Error('inner key must not be handled') } }
+    kroot.props.onKeyDown(innerEv)
+    assert.equal(h.ofType('done').length, 1, 'inner key events do not trigger the card')
+    assert.deepEqual(h.opened, [])
+    // close from the collapsed strip: stops propagation, removes card and its timer
+    h.advance(60000)
+    t = h.ofType('done')[0]
+    assert.equal(t.collapsed, true)
+    const closeBtn = v2First(v2Root(h, t), (n) => v2HasClass(n, 'dtn-mini-close'))
+    ev = v2Click(closeBtn)
+    assert.equal(ev.stopped, true)
+    assert.equal(h.toasts().length, 0, 'mini close removes the reminder')
+    assert.deepEqual(h.opened, [], 'close is not a primary action')
+    assert.equal(h.pendingTimers(), 0, 'closing the card clears its collapse timer')
+    h.advance(120000)
+    assert.equal(h.toasts().length, 0)
+    h.close()
+  })
+
+  await astep('v2 collapse: settings switch (default on) disables auto-fold, restores expanded cards and persists', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('S', { title: '会话戊' })
+    runComplete(h, 'S')
+    const label = '60 秒后自动折叠提醒卡'
+    let sw = v2Switch(h, label)
+    assert.ok(sw, 'auto-collapse switch is rendered in the settings slot')
+    assert.equal(sw.props['aria-checked'], 'true', 'defaults to on')
+    assert.ok(v2HasClass(sw, 'dtn-switch-on'))
+    h.advance(30000)
+    // turn the switch off before the 60s mark: the pending countdown is cancelled
+    v2Click(sw)
+    sw = v2Switch(h, label)
+    assert.equal(sw.props['aria-checked'], 'false')
+    assert.ok(!v2HasClass(sw, 'dtn-switch-on'))
+    assert.equal(JSON.parse(h.localStorage.store['dsh-task-notify.prefs.v1']).autoCollapse, false, 'preference persisted')
+    assert.equal(h.ofType('done')[0].collapsed, false, 'already-expanded card stays expanded')
+    assert.equal(h.pendingTimers(), 0, 'disabling cancels outstanding collapse timers')
+    h.advance(180000)
+    assert.equal(h.ofType('done')[0].collapsed, false, 'never auto-folds while disabled')
+    assert.equal(h.toasts().length, 1)
+    // a card that appears while disabled also stays expanded
+    h.addSession('S2', { title: '会话己' })
+    runComplete(h, 'S2', true)
+    h.advance(120000)
+    assert.equal(h.ofType('error')[0].collapsed, false, 'new cards do not fold while disabled')
+    // manual fold still works while the switch is off, and no timer is armed
+    let foldBtn = v2First(v2Root(h, h.ofType('error')[0]), (n) => v2HasClass(n, 'dtn-collapse'))
+    v2Click(foldBtn)
+    assert.equal(h.ofType('error')[0].collapsed, true, 'manual fold is available even when auto-fold is disabled')
+    assert.equal(h.pendingTimers(), 0, 'manual fold arms no timer while auto-fold is off')
+    // expanding while disabled stays expanded
+    v2Click(v2First(v2Root(h, h.ofType('error')[0]), (n) => v2HasClass(n, 'dtn-mini-expand')))
+    assert.equal(h.ofType('error')[0].collapsed, false)
+    h.advance(120000)
+    assert.equal(h.ofType('error')[0].collapsed, false, 'expand does not arm a timer while auto-fold is off')
+    // turn it back on: currently expanded cards get a fresh 60s countdown
+    sw = v2Switch(h, label)
+    v2Click(sw)
+    sw = v2Switch(h, label)
+    assert.equal(sw.props['aria-checked'], 'true')
+    assert.equal(JSON.parse(h.localStorage.store['dsh-task-notify.prefs.v1']).autoCollapse, true)
+    h.advance(59999)
+    assert.equal(h.ofType('done')[0].collapsed, false, 're-enabling restarts the countdown, not an immediate fold')
+    assert.equal(h.ofType('error')[0].collapsed, false)
+    h.advance(1)
+    assert.equal(h.ofType('done')[0].collapsed, true, 'cards fold 60s after auto-fold is re-enabled')
+    assert.equal(h.ofType('error')[0].collapsed, true)
+    assert.equal(h.pendingTimers(), 0)
+    h.close()
+    // a stored "off" preference survives a fresh engine start
+    const h2 = createHarness({
+      fakeTimers: true,
+      storage: { 'dsh-task-notify.prefs.v1': JSON.stringify({ enabled: true, system: true, sound: true, autoCollapse: false }) },
+    })
+    const sw2 = v2Switch(h2, label)
+    assert.equal(sw2.props['aria-checked'], 'false', 'stored disabled preference is restored')
+    h2.addSession('Z', { title: '会话庚' })
+    runComplete(h2, 'Z')
+    h2.advance(120000)
+    assert.equal(h2.ofType('done')[0].collapsed, false)
+    h2.close()
+  })
+
+  await astep('v2 collapse: turning auto-fold off restores auto-collapsed cards but keeps manual folds', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('S3', { title: '会话辛' })
+    h.addSession('S4', { title: '会话壬' })
+    runComplete(h, 'S3')
+    runComplete(h, 'S4')
+    h.advance(60000)
+    assert.equal(h.ofType('done').every((t) => t.collapsed === true), true, 'both cards auto-folded')
+    // Fold S3 by hand before disabling: that explicit choice must survive.
+    const s3 = h.ofType('done').find((t) => t.sessionId === 'S3')
+    v2Click(v2First(v2Root(h, s3), (n) => v2HasClass(n, 'dtn-mini-expand')))
+    assert.equal(h.toasts().find((t) => t.sessionId === 'S3').collapsed, false, 'S3 expanded again')
+    assert.equal(h.toasts().find((t) => t.sessionId === 'S4').collapsed, true, 'S4 still auto-folded')
+    const label = '60 秒后自动折叠提醒卡'
+    v2Click(v2Switch(h, label)) // off
+    const after = h.toasts()
+    assert.equal(after.find((t) => t.sessionId === 'S4').collapsed, false, 'auto-folded S4 is restored to the full card when the switch is turned off')
+    assert.equal(after.find((t) => t.sessionId === 'S3').collapsed, false)
+    assert.equal(h.pendingTimers(), 0)
+    h.advance(180000)
+    assert.equal(h.toasts().every((t) => t.collapsed === false), true, 'nothing folds while disabled')
+    // Manual fold while disabled: stays folded even when auto-fold is re-enabled.
+    const s3b = h.toasts().find((t) => t.sessionId === 'S3')
+    v2Click(v2First(v2Root(h, s3b), (n) => v2HasClass(n, 'dtn-collapse')))
+    assert.equal(h.toasts().find((t) => t.sessionId === 'S3').collapsed, true)
+    v2Click(v2Switch(h, label)) // on
+    h.advance(60000)
+    assert.equal(h.toasts().find((t) => t.sessionId === 'S4').collapsed, true, 'expanded S4 folds 60s after re-enabling')
+    assert.equal(h.toasts().find((t) => t.sessionId === 'S3').collapsed, true, 'manually folded S3 never auto-expands')
+    h.advance(600000)
+    assert.equal(h.toasts().find((t) => t.sessionId === 'S3').collapsed, true, 'manual fold is kept')
+    h.close()
+  })
+
+  await astep('v2 collapse: closing a card, removing its session or disposing the engine leaves no timers behind', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('X', { title: '会话X' })
+    runComplete(h, 'X')
+    h.advance(1000)
+    assert.equal(h.pendingTimers(), 1, 'one collapse timer armed')
+    // close via the expanded card's close button
+    let closeBtn = v2First(v2Root(h, h.ofType('done')[0]), (n) => v2HasClass(n, 'dtn-close'))
+    let ev = v2Click(closeBtn)
+    assert.equal(ev.stopped, true)
+    assert.equal(h.toasts().length, 0, 'close button removes the card')
+    assert.equal(h.pendingTimers(), 0, 'close button clears the collapse timer')
+    h.advance(120000)
+    assert.equal(h.toasts().length, 0)
+    // "read" closes the local reminder only, and also clears its timer
+    runComplete(h, 'X')
+    h.advance(500)
+    const readBtn = v2First(v2Root(h, h.ofType('done')[0]), (n) => v2HasClass(n, 'dtn-read'))
+    v2Click(readBtn)
+    assert.equal(h.toasts().length, 0)
+    assert.equal(h.pendingTimers(), 0, 'read button clears the timer')
+    assert.deepEqual(h.opened, [], 'read never opens or marks the session')
+    // collapsing via timer leaves zero timers; a new reminder then gets its own
+    runComplete(h, 'X')
+    h.advance(60000)
+    assert.equal(h.ofType('done')[0].collapsed, true)
+    assert.equal(h.pendingTimers(), 0)
+    // dismiss the folded card through the mini close button before the next turn
+    v2Click(v2First(v2Root(h, h.ofType('done')[0]), (n) => v2HasClass(n, 'dtn-mini-close')))
+    assert.equal(h.toasts().length, 0, 'mini close removes a folded reminder')
+    // session removed from the list -> its cards, timers and system handles are dropped
+    runComplete(h, 'X')
+    h.advance(1000)
+    assert.equal(h.toasts().length, 1)
+    const liveNotif = h.notifications[h.notifications.length - 1]
+    assert.equal(liveNotif.closed, false)
+    assert.equal(h.pendingTimers(), 1)
+    h.removeSession('X')
+    assert.equal(h.toasts().length, 0, 'removing the session drops its local reminder')
+    assert.equal(liveNotif.closed, true, 'removing the session closes the matching system notification')
+    assert.equal(h.pendingTimers(), 0, 'removing the session leaves no collapse timer')
+    h.advance(120000)
+    assert.equal(h.toasts().length, 0)
+    // preview cards can be re-opened: the old card's timer is replaced, never duplicated
+    h.setStatus('X', { pendingInteraction: undefined })
+    h.addSession('X', { title: '会话X' })
+    const chip = v2First(v2Render(h, 'settings.general.group.notifications.item'), (n) => v2HasClass(n, 'dtn-chip') && v2HasClass(n, 'dtn-chip-confirm'))
+    assert.ok(chip, 'preview chip exists')
+    chip.props.onClick()
+    h.advance(30000)
+    chip.props.onClick()
+    h.advance(30000)
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.ofType('confirm')[0].collapsed, false, 're-preview resets the countdown of the single demo card')
+    h.advance(30000)
+    assert.equal(h.ofType('confirm')[0].collapsed, true, 'the demo card folds 60s after the latest preview')
+    assert.equal(h.pendingTimers(), 0)
+    // engine dispose clears everything that is still armed
+    h.addSession('Y', { title: '会话Y' })
+    runComplete(h, 'Y')
+    h.advance(1000)
+    assert.equal(h.pendingTimers(), 1)
+    h.close()
+    assert.equal(h.pendingTimers(), 0, 'dispose clears the armed collapse timer')
+    h.advance(120000)
+    assert.equal(h.toasts().length, 0)
+    assert.equal(h.listenerCounts().win.listenerCount('blur'), 0)
+    assert.equal(h.listenerCounts().win.listenerCount('focus'), 0)
+    assert.equal(h.listenerCounts().doc.listenerCount('visibilitychange'), 0)
+  })
+
+  // ============================================ v2 auto-dismiss on return to DSH
+  // Small shared helpers for the adapter/polling tests (also used by part 03).
+  function v2Res(body, headers) {
+    const text = typeof body === 'string' ? body : JSON.stringify(body)
+    const hmap = headers || {}
+    return {
+      ok: true,
+      status: 200,
+      headers: {
+        get(name) {
+          const k = String(name).toLowerCase()
+          if (Object.prototype.hasOwnProperty.call(hmap, k)) return hmap[k]
+          if (Object.prototype.hasOwnProperty.call(hmap, name)) return hmap[name]
+          return null
+        },
+      },
+      text: () => Promise.resolve(text),
+    }
+  }
+  function v2Fetch(handler) {
+    const calls = []
+    const fn = function (url, init) {
+      calls.push({ url: url, init: init || {} })
+      return Promise.resolve()
+        .then(function () { return handler(url, init || {}, calls.length) })
+        .then(function (out) {
+          if (out && out.__throw) throw new Error('network down')
+          return out
+        })
+    }
+    fn.calls = calls
+    return fn
+  }
+  function v2Register(h, descriptor) {
+    assert.equal(typeof h.window.dshTaskNotify, 'object', 'public extension namespace exposed')
+    assert.equal(typeof h.window.dshTaskNotify.registerWaitingAdapter, 'function', 'registerWaitingAdapter exposed')
+    return h.window.dshTaskNotify.registerWaitingAdapter(descriptor)
+  }
+  function v2Chip(h, type) {
+    const tree = v2Render(h, 'settings.general.group.notifications.item')
+    const chip = v2First(tree, (n) => n.type === 'button' && v2HasClass(n, 'dtn-chip-' + type))
+    assert.ok(chip, 'preview chip for ' + type)
+    v2Click(chip)
+  }
+
+  await astep('v2 return: focus without leaving keeps every card; blur→focus fades all three types, closes OS toasts and never changes DSH state', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('A', { title: '会话甲' })
+    h.addSession('B', { title: '会话乙' })
+    h.addSession('C', { title: '会话丙' })
+    runComplete(h, 'A')
+    runComplete(h, 'B', true)
+    h.setStatus('C', { pendingInteraction: { kind: 'question', key: 'q-return', questions: [{ question: '是否继续？' }] } })
+    assert.equal(h.toasts().length, 3)
+    assert.equal(h.notifications.length, 3, 'three system toasts were raised')
+    assert.ok(h.notifications.every((n) => n.closed === false))
+    const readBefore = JSON.stringify(h.reading.items)
+    const statusBefore = JSON.stringify(Array.from(h.statusSnapshot().entries()))
+    // Already in front of DSH: focus / visibility events without ever leaving do nothing.
+    h.focusWindow()
+    h.showPage()
+    h.advance(500)
+    assert.equal(h.toasts().length, 3, 'never left → cards stay expanded')
+    assert.ok(h.toasts().every((t) => !t.leaving && !t.collapsed))
+    assert.ok(h.notifications.every((n) => n.closed === false))
+    // Leaving marks the absence but does not dismiss anything by itself.
+    h.blurWindow()
+    h.advance(5000)
+    assert.equal(h.toasts().length, 3, 'blur alone never dismisses')
+    assert.ok(h.toasts().every((t) => !t.leaving))
+    assert.ok(h.notifications.every((n) => n.closed === false))
+    // Coming back fades every local card (short 190ms animation by default).
+    h.focusWindow()
+    assert.equal(h.toasts().length, 3, 'cards remain mounted while fading')
+    assert.ok(h.toasts().every((t) => t.leaving === true))
+    for (const t of h.toasts()) {
+      const root = v2Root(h, t)
+      assert.ok(v2HasClass(root, 'dtn-leaving'), 'leaving class on ' + t.type)
+      assert.ok(!v2HasClass(root, 'dtn-collapsed'))
+    }
+    const css = v2OverlayCss(h)
+    assert.ok(css.indexOf('.dtn-card.dtn-leaving{opacity:0;pointer-events:none;transition:opacity .19s ease !important;}') !== -1, 'fade CSS present')
+    assert.ok(h.notifications.every((n) => n.closed === true), 'all matching system toasts closed best-effort')
+    assert.equal(h.pendingTimers(), 3, 'three 190ms removal timers and no collapse timers')
+    h.advance(189)
+    assert.equal(h.toasts().length, 3, 'still fading before 190ms')
+    h.advance(1)
+    assert.equal(h.toasts().length, 0, 'all reminders removed after 190ms')
+    assert.equal(h.pendingTimers(), 0)
+    assert.equal(JSON.stringify(h.reading.items), readBefore, 'read records untouched')
+    assert.equal(JSON.stringify(Array.from(h.statusSnapshot().entries())), statusBefore, 'session status and pendingInteraction untouched')
+    assert.deepEqual(h.opened, [], 'nothing opened, approved or answered')
+    // Returning again with nothing on screen is a harmless no-op.
+    h.blurWindow()
+    h.focusWindow()
+    h.advance(500)
+    assert.equal(h.toasts().length, 0)
+    assert.equal(h.pendingTimers(), 0)
+    h.close()
+  })
+
+  await astep('v2 return: cards raised while DSH was in the background (blur+hidden) are dismissed together once visible again', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('A', { title: '会话甲' })
+    h.addSession('B', { title: '会话乙' })
+    runComplete(h, 'A')
+    h.blurWindow()
+    h.hidePage()
+    assert.equal(h.toasts().length, 1, 'existing card survives while away')
+    // A new reminder appears while the user is away.
+    runComplete(h, 'B', true)
+    assert.equal(h.toasts().length, 2)
+    // A focus event while the document is still hidden is not "back at DSH".
+    h.focusWindow()
+    h.advance(500)
+    assert.equal(h.toasts().length, 2, 'still hidden → not dismissed early')
+    assert.ok(h.toasts().every((t) => !t.leaving))
+    // Page becomes visible again → both the old and the newly raised card fade out.
+    h.showPage()
+    assert.equal(h.toasts().length, 2)
+    assert.ok(h.toasts().every((t) => t.leaving === true))
+    assert.equal(h.notifications.length, 2)
+    assert.ok(h.notifications.every((n) => n.closed === true))
+    assert.equal(h.pendingTimers(), 2)
+    h.advance(190)
+    assert.equal(h.toasts().length, 0)
+    assert.equal(h.pendingTimers(), 0)
+    h.close()
+  })
+
+  await astep('v2 return: visibilitychange hidden→visible alone dismisses; reduced motion removes preview and real cards immediately', async () => {
+    const h = createHarness({ fakeTimers: true, reducedMotion: true })
+    h.addSession('A', { title: '会话甲' })
+    runComplete(h, 'A')
+    v2Chip(h, 'error')
+    assert.equal(h.toasts().length, 2, 'real card plus preview card')
+    assert.ok(h.notifications.length >= 2)
+    h.hidePage()
+    assert.equal(h.toasts().length, 2, 'hiding alone never dismisses')
+    h.showPage()
+    assert.equal(h.toasts().length, 0, 'reduced motion: gone right away on return')
+    assert.equal(h.pendingTimers(), 0, 'no removal timer when motion is reduced')
+    assert.ok(h.notifications.every((n) => n.closed === true))
+    assert.deepEqual(h.opened, [])
+    assert.match(v2OverlayCss(h), /@media \(prefers-reduced-motion: reduce\)\{\s*\.dtn-card\{animation:none !important;transition:none !important;\}/, 'reduced-motion CSS disables transitions')
+    h.close()
+  })
+
+  await astep('v2 return: an auto-dismissed core pending is remembered; new key notifies again, manual preview still works', async () => {
+    const h = createHarness({ fakeTimers: true })
+    h.addSession('A', { title: '会话甲' })
+    const q1 = { kind: 'question', key: 'q-return-1', questions: [{ question: '继续吗？' }] }
+    h.setStatus('A', { pendingInteraction: q1 })
+    assert.equal(h.toasts().length, 1)
+    assert.equal(h.ofType('confirm')[0].source, null)
+    assert.equal(h.ofType('confirm')[0].requestKey, 'q-return-1')
+    h.blurWindow()
+    h.focusWindow()
+    h.advance(190)
+    assert.equal(h.toasts().length, 0)
+    // Status republished while the same interaction is still unanswered: no immediate re-pop.
+    h.setStatus('A', { running: false })
+    h.setStatus('A', { pendingInteraction: Object.assign({}, q1) })
+    h.advance(5000)
+    assert.equal(h.toasts().length, 0, 'same pending key is not re-announced after auto-dismiss')
+    h.setStatus('A', { running: true })
+    h.setStatus('A', { running: false })
+    assert.equal(h.toasts().length, 0, 'running toggles do not resurrect the digested pending')
+    // Manual preview remains available after an auto-dismiss.
+    v2Chip(h, 'confirm')
+    assert.equal(h.toasts().length, 1)
+    assert.equal(h.ofType('confirm')[0].demo, true)
+    v2Click(v2First(v2Root(h, h.toasts()[0]), (n) => v2HasClass(n, 'dtn-close')))
+    assert.equal(h.toasts().length, 0, 'preview can be closed normally')
+    // A brand-new pending key is a new signal and notifies.
+    h.setStatus('A', { pendingInteraction: { kind: 'approval', key: 'q-return-2', toolName: 'bash', reason: '执行命令' } })
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.ofType('confirm')[0].requestKey, 'q-return-2')
+    assert.match(h.ofType('confirm')[0].heading, /需要你授权/)
+    // Interaction cleared, then the same key appears again → a fresh interaction notifies.
+    h.setStatus('A', { pendingInteraction: undefined })
+    assert.equal(h.toasts().length, 0)
+    h.setStatus('A', { pendingInteraction: { kind: 'approval', key: 'q-return-2', toolName: 'bash' } })
+    assert.equal(h.ofType('confirm').length, 1, 'cleared and re-raised counts as a new signal')
+    h.close()
+  })
+
+  await astep('v2 core: unknown pending kinds get generic copy and are never duplicated by an adapter while pending', async () => {
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/ext-board/state') === 0) return v2Res({ session: { waiting: true, ticket: 'ext-1' } })
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    const unregister = v2Register(h, {
+      id: 'ext-board',
+      endpoint: '/plugins/ext-board/state',
+      query: { session: '{sessionId}' },
+      classify(body, ctx) {
+        if (!body || typeof body !== 'object' || !body.session) return { state: 'unknown' }
+        return body.session.waiting
+          ? { state: 'needs-user', requestKey: body.session.ticket, title: '外部看板待确认', detail: '有工单等待处理', osLabel: '外部看板' }
+          : { state: 'idle' }
+      },
+    })
+    assert.equal(typeof unregister, 'function', 'registration returns an unregister function')
+    h.addSession('A', { title: '会话甲' })
+    h.setStatus('A', { pendingInteraction: { kind: 'something-new', key: 'core-future-1' } })
+    assert.equal(h.toasts().length, 1)
+    const card = h.ofType('confirm')[0]
+    assert.equal(card.source, null, 'core card, not an adapter card')
+    assert.equal(card.eyebrow, '需要你确认')
+    assert.equal(card.heading, '需要你确认', 'unknown kind falls back to generic heading')
+    assert.equal(card.detail, '有新的请求正在等你处理', 'unknown kind falls back to generic detail')
+    assert.equal(card.actionLabel, '去确认')
+    assert.equal(card.requestKey, 'core-future-1')
+    // Core pending has priority: no adapter is polled and no adapter card is stacked.
+    h.advance(30000)
+    await microtasks(20)
+    assert.equal(fetchMock.calls.length, 0, 'no adapter GET while a core pending exists')
+    assert.equal(h.ofType('confirm').length, 1, 'no adapter confirm duplicates the core card')
+    assert.equal(h.toasts().length, 1)
+    h.close()
+  })
+
+
+  // ================================== v2 generic waiting adapters (declarative)
+  await astep('v2 adapter: registerWaitingAdapter rejects invalid ids, external/unsafe endpoints and write-style descriptors', async () => {
+    const fetchMock = v2Fetch(() => v2Res({ teams: [] }))
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    const api = h.window.dshTaskNotify
+    assert.equal(api.version, '0.2.0')
+    const base = { endpoint: '/plugins/x/state', classify: () => ({ state: 'idle' }) }
+    const reg = (over) => api.registerWaitingAdapter(Object.assign({}, base, over))
+    assert.throws(() => api.registerWaitingAdapter(), /descriptor must be an object/)
+    assert.throws(() => reg({ id: 'x' }), /id must match/, 'too short id')
+    assert.throws(() => reg({ id: 'Bad_ID' }), /id must match/, 'uppercase/underscore id')
+    assert.throws(() => reg({ id: '1ok' }), /id must match/, 'must start with a letter')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: 'https://evil.example/state' }), /same-origin relative path/, 'absolute https URL')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '//evil.example/state' }), /same-origin relative path/, 'protocol-relative URL')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: 'http:/state' }), /same-origin relative path/, 'scheme without slashes')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: 'plugins/x/state' }), /same-origin relative path/, 'missing leading slash')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '' }), /non-empty relative path/, 'empty endpoint')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/../secret' }), /traverse directories/, 'dot-dot traversal')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/./secret' }), /traverse directories/, 'dot segment')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state?y=1' }), /must not contain a query, fragment/, 'embedded query')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state#frag' }), /must not contain a query, fragment/, 'embedded fragment')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/%2e%2e/secret' }), /percent-encoding/, 'percent encoding')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins\\x\\state' }), /backslash/, 'backslash')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', method: 'POST' }), /only use GET/, 'POST rejected')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', method: 'DELETE' }), /only use GET/, 'DELETE rejected')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', method: 1 }), /only use GET/, 'non-string method rejected')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', body: '{}' }), /read-only/, 'body rejected')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', headers: { 'X-A': '1' } }), /read-only/, 'custom headers rejected')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', classify: 'nope' }), /classify/, 'classify must be function')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', select: 'nope' }), /select must be a function/, 'select must be function')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', query: { 'bad key': '1' } }), /query parameter name is invalid/, 'bad query key')
+    assert.throws(() => reg({ id: 'ok-id', endpoint: '/plugins/x/state', query: { session: { nested: 1 } } }), /query values must be strings, numbers or booleans/, 'object query value')
+    assert.throws(() => reg({ id: 'agent-teams', endpoint: '/plugins/x/state', classify: () => ({ state: 'idle' }) }), /id is reserved/, 'built-in id reserved')
+    assert.throws(() => reg({ id: 'core', endpoint: '/plugins/x/state', classify: () => ({ state: 'idle' }) }), /id is reserved/, 'core reserved')
+    assert.throws(() => reg({ id: 'team', endpoint: '/plugins/x/state', classify: () => ({ state: 'idle' }) }), /id is reserved/, 'team reserved')
+    // Valid same-origin GET (explicit method allowed); disposer is idempotent.
+    const off = api.registerWaitingAdapter({ id: 'ok-id', endpoint: '/plugins/x/state', method: 'get', classify: () => ({ state: 'idle' }) })
+    assert.equal(typeof off, 'function')
+    assert.throws(() => api.registerWaitingAdapter({ id: 'ok-id', endpoint: '/plugins/x/state', classify: () => ({ state: 'idle' }) }), /already registered/, 'duplicate id rejected')
+    off()
+    off()
+    const again = api.registerWaitingAdapter({ id: 'ok-id', endpoint: '/plugins/x/state', classify: () => ({ state: 'idle' }) })
+    again()
+    assert.equal(fetchMock.calls.length, 0, 'rejected descriptors never issue any request')
+    h.close()
+  })
+
+  await astep('v2 adapter: a custom non-AgentTeams plugin registers a read-only GET descriptor and drives its own confirm card', async () => {
+    let ticket = { status: 'waiting', ticket: 'T-100' }
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/ticket-desk/queue') === 0) {
+        const u = new URL(url, 'http://localhost')
+        const sid = u.searchParams.get('session')
+        return v2Res({ view: 'compact', data: { byId: { [sid]: ticket } } })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fetch: fetchMock })
+    const unregister = v2Register(h, {
+      id: 'ticket-desk',
+      endpoint: '/plugins/ticket-desk/queue',
+      query: { session: '{sessionId}', view: 'compact' },
+      select(body) { return body && body.view === 'compact' ? body.data : null },
+      classify(body, ctx) {
+        const rec = body && body.byId && body.byId[ctx.sessionId]
+        if (!rec) return { state: 'unknown' }
+        if (rec.status === 'waiting') {
+          return {
+            state: 'needs-user', requestKey: rec.ticket, kind: 'ticket',
+            title: '工单等待你确认', detail: '工单 #' + rec.ticket + ' 需要处理', osLabel: '工单待确认', eyebrow: '外部工单待确认',
+          }
+        }
+        if (rec.status === 'working') return { state: 'busy' }
+        return { state: 'idle' }
+      },
+    })
+    h.addSession('A', { title: '工单会话' })
+    runComplete(h, 'A')
+    await microtasks(20)
+    const ticketCalls = fetchMock.calls.filter((c) => c.url.indexOf('/plugins/ticket-desk/queue') === 0)
+    assert.ok(ticketCalls.length >= 1, 'custom adapter probed at turn end')
+    const first = ticketCalls[0]
+    assert.equal(first.url, '/plugins/ticket-desk/queue?session=A&view=compact')
+    assert.equal(first.init.method, 'GET')
+    assert.equal(first.init.body, undefined)
+    assert.equal(first.init.headers, undefined, 'fresh gate probe is unconditional')
+    assert.ok(fetchMock.calls.some((c) => c.url === '/plugins/dsh-agent-teams/state?session=A&summary=1'), 'built-in AgentTeams adapter still probed alongside')
+    assert.equal(h.ofType('done').length, 0, 'needs-user suppresses the done card')
+    assert.equal(h.ofType('error').length, 0)
+    const confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 1, 'exactly one adapter confirm card')
+    const t = confirms[0]
+    assert.equal(t.demo, false)
+    assert.equal(t.source, 'ticket-desk', 'card attributed to the custom adapter id')
+    assert.equal(t.sessionId, 'A')
+    assert.equal(t.title, '工单会话')
+    assert.equal(t.requestKey, 'T-100')
+    assert.equal(t.eyebrow, '外部工单待确认')
+    assert.equal(t.heading, '工单等待你确认')
+    assert.equal(t.detail, '工单 #T-100 需要处理')
+    assert.equal(t.actionLabel, '去确认')
+    const note = h.notifications[h.notifications.length - 1]
+    assert.ok(note, 'adapter confirm raised a system notification while DSH was unfocused')
+    assert.equal(note.title, '⏳ 工单待确认 · DeepSeek Harness')
+    assert.equal(note.opts.body, '工单会话 — 工单 #T-100 需要处理')
+    assert.equal(note.closed, false)
+    // Primary action: opens the session and removes the card; it never answers the plugin request.
+    const root = v2Root(h, t)
+    const act = v2First(root, (n) => v2HasClass(n, 'dtn-action'))
+    assert.ok(v2Text(act).indexOf('去确认') === 0, 'primary action keeps the shared 去确认 label')
+    v2Click(act)
+    await microtasks(4)
+    assert.deepEqual(h.opened, ['A'])
+    assert.equal(h.toasts().length, 0, 'primary action dismisses the local reminder')
+    assert.equal(note.closed, true, 'dismissing also closes the OS notification')
+    // Another turn-end without a new running phase: the same waiting ticket is not re-announced.
+    h.setReading('A', { completedTurn: 2 })
+    await microtasks(20)
+    assert.equal(h.ofType('confirm').length, 0, 'same session + same requestKey is not announced twice')
+    assert.equal(h.ofType('done').length, 0, 'still waiting → no done')
+    // Backend starts working → internal progress, still silent; completion is deferred.
+    ticket = { status: 'working' }
+    runComplete(h, 'A')
+    await microtasks(20)
+    assert.equal(h.ofType('done').length, 0, 'busy adapter suppresses done')
+    assert.equal(h.ofType('confirm').length, 0)
+    // Backend becomes idle → the deferred completion is released, with a normal done card.
+    ticket = { status: 'resolved' }
+    runComplete(h, 'A')
+    await microtasks(20)
+    assert.equal(h.ofType('confirm').length, 0)
+    const dones = h.ofType('done')
+    assert.ok(dones.length >= 1, 'idle lets the normal completion through')
+    assert.equal(dones[0].title, '工单会话')
+    assert.equal(dones[0].source, null)
+    // A new ticket id is a new signal and notifies again.
+    ticket = { status: 'waiting', ticket: 'T-200' }
+    runComplete(h, 'A')
+    await microtasks(20)
+    const again = h.ofType('confirm')
+    assert.equal(again.length, 1, 'new requestKey notifies again')
+    assert.equal(again[0].requestKey, 'T-200')
+    assert.equal(again[0].source, 'ticket-desk')
+    assert.equal(again[0].detail, '工单 #T-200 需要处理')
+    // Unregistering stops further probes for the custom adapter.
+    unregister()
+    const before = fetchMock.calls.filter((c) => c.url.indexOf('/plugins/ticket-desk/queue') === 0).length
+    h.setReading('A', { completedTurn: 5 })
+    await microtasks(20)
+    const after = fetchMock.calls.filter((c) => c.url.indexOf('/plugins/ticket-desk/queue') === 0).length
+    assert.equal(after, before, 'unregistered adapter is never probed again')
+    h.close()
+  })
+
+  await astep('v2 core priority: a new core pending clears an adapter confirm and suppresses adapter probes until it is resolved', async () => {
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/ext-board/state') === 0) {
+        return v2Res({ session: { waiting: true, ticket: 'ext-1' } })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    v2Register(h, {
+      id: 'ext-board',
+      endpoint: '/plugins/ext-board/state',
+      // query may also be a function receiving the session id.
+      query(sessionId) { return { session: sessionId } },
+      classify(body) {
+        if (!body || typeof body !== 'object' || !body.session) return { state: 'unknown' }
+        return body.session.waiting ? { state: 'needs-user', requestKey: body.session.ticket } : { state: 'idle' }
+      },
+    })
+    h.addSession('A', { title: '会话甲' })
+    h.setStatus('A', { running: true })
+    assert.equal(fetchMock.calls.length, 0, 'a fresh poller waits one interval before its first probe')
+    h.advance(1500)
+    await microtasks(30)
+    const active = h.ofType('confirm')
+    assert.equal(active.length, 1, 'adapter confirm raised by polling while the session runs')
+    const extCall = fetchMock.calls.find((c) => c.url.indexOf('/plugins/ext-board/state') === 0)
+    assert.ok(extCall, 'custom adapter was polled')
+    assert.equal(extCall.url, '/plugins/ext-board/state?session=A', 'function query + session placeholder build the GET URL')
+    assert.equal(active[0].source, 'ext-board')
+    assert.equal(active[0].heading, '有插件请求等你确认', 'custom adapter without copy gets the generic adapter wording')
+    assert.equal(active[0].detail, '已注册的插件状态显示有事项等待你处理，点击回到会话查看')
+    assert.equal(active[0].requestKey, 'ext-1')
+    // Core pending arrives while the adapter card is on screen.
+    const callsBefore = fetchMock.calls.length
+    h.setStatus('A', { pendingInteraction: { kind: 'approval', key: 'core-now', toolName: 'bash' } })
+    const mixed = h.ofType('confirm')
+    assert.equal(mixed.length, 1, 'adapter confirm replaced by the core confirmation')
+    assert.equal(mixed[0].source, null)
+    assert.equal(mixed[0].requestKey, 'core-now')
+    assert.equal(mixed[0].heading, '需要你授权')
+    h.advance(30000)
+    await microtasks(30)
+    assert.equal(fetchMock.calls.length, callsBefore, 'no adapter probe while the core interaction is pending')
+    assert.equal(h.ofType('confirm').length, 1, 'adapter never stacks a second confirm beside core pending')
+    // Core interaction answered/disappears → adapter is polled again and may re-surface.
+    h.setStatus('A', { pendingInteraction: undefined })
+    assert.equal(h.ofType('confirm').length, 0, 'clearing core pending clears the core card')
+    h.advance(1500)
+    await microtasks(30)
+    const back = h.ofType('confirm')
+    assert.equal(back.length, 1, 'adapter confirm comes back after the core pending is gone')
+    assert.equal(back[0].source, 'ext-board')
+    assert.equal(back[0].requestKey, 'ext-1')
+    h.close()
+  })
+
+
+  // ==================================== v2 polling scheduler (fast/discovery)
+  await astep('v2 polling: a running session is fast-polled at 1.5s per adapter; in-flight requests never overlap; timeouts recover', async () => {
+    const pendingPulse = []
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/pulse/state') === 0) {
+        return new Promise(function (resolve) { pendingPulse.push(resolve) })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    const pulseCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/pulse/state') === 0).length
+    v2Register(h, {
+      id: 'pulse', endpoint: '/plugins/pulse/state', timeoutMs: 2500,
+      classify(body) { return body && body.holder === 'idle' ? { state: 'idle' } : { state: 'unknown' } },
+    })
+    h.addSession('A', { title: '会话甲' })
+    h.advance(60000)
+    await microtasks(20)
+    assert.equal(fetchMock.calls.length, 0, 'idle sessions with no activity are never polled')
+    h.setStatus('A', { running: true })
+    assert.equal(fetchMock.calls.length, 0, 'new pollers wait one interval before the first probe')
+    h.advance(1499)
+    await microtasks(20)
+    assert.equal(fetchMock.calls.length, 0)
+    h.advance(1)
+    await microtasks(30)
+    assert.equal(pulseCalls(), 1)
+    const firstPulse = fetchMock.calls.find((c) => c.url.indexOf('/plugins/pulse/state') === 0)
+    assert.ok(firstPulse, 'pulse adapter was polled')
+    assert.equal(firstPulse.url, '/plugins/pulse/state?session=A')
+    assert.equal(firstPulse.init.method, 'GET')
+    // The request is still hanging: no second request while it is in flight, even past one interval.
+    h.advance(2000)
+    await microtasks(30)
+    assert.equal(pulseCalls(), 1, 'in-flight probe is never duplicated')
+    // Timeout at 2500ms after the request → treated as unknown, next probe after one 1.5s interval.
+    h.advance(500)
+    await microtasks(30)
+    assert.equal(pulseCalls(), 1, 'timeout itself does not start a new request')
+    h.advance(1499)
+    await microtasks(30)
+    assert.equal(pulseCalls(), 1, 'next probe is scheduled one backoff interval after the failure')
+    h.advance(1)
+    await microtasks(20)
+    assert.equal(pulseCalls(), 2, 'retry after the timeout backoff')
+    pendingPulse[1](v2Res({ holder: 'idle' }))
+    await microtasks(30)
+    h.advance(1500)
+    await microtasks(20)
+    assert.equal(pulseCalls(), 3, 'a successful read restores the 1.5s fast cadence')
+    pendingPulse[2](v2Res({ holder: 'idle' }))
+    await microtasks(20)
+    h.close()
+  })
+
+  await astep('v2 polling: a hidden page pauses every probe; visible again or refocusing probes immediately', async () => {
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/beat/state') === 0) return v2Res({ holder: 'idle' })
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    const beatCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/beat/state') === 0).length
+    const teamCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/dsh-agent-teams/state') === 0).length
+    v2Register(h, {
+      id: 'beat', endpoint: '/plugins/beat/state',
+      classify(body) { return body && body.holder === 'idle' ? { state: 'idle' } : { state: 'unknown' } },
+    })
+    h.addSession('A', { title: '会话甲' })
+    h.setStatus('A', { running: true })
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(beatCalls(), 1)
+    assert.equal(teamCalls(), 1, 'built-in adapter is polled on the same cadence')
+    // Document becomes hidden: all poll timers are paused.
+    h.hidePage()
+    h.advance(30000)
+    await microtasks(30)
+    assert.equal(beatCalls(), 1, 'no probe while hidden')
+    assert.equal(teamCalls(), 1)
+    assert.equal(fetchMock.calls.length, 2)
+    assert.equal(h.pendingTimers(), 0, 'no polling timer remains scheduled while hidden')
+    // Visible again → immediate probe (no waiting for the next interval).
+    h.showPage()
+    assert.equal(beatCalls(), 1, 'probe is scheduled asynchronously, not synchronously inside the event')
+    h.advance(1)
+    await microtasks(40)
+    assert.equal(beatCalls(), 2, 'immediate catch-up probe on becoming visible')
+    assert.equal(teamCalls(), 2)
+    // Blur while still visible keeps polling; focusing back probes immediately again.
+    h.advance(100)
+    h.blurWindow()
+    h.focusWindow()
+    assert.equal(beatCalls(), 2)
+    h.advance(1)
+    await microtasks(40)
+    assert.equal(beatCalls(), 3, 'immediate catch-up probe when focus returns')
+    // Normal fast cadence continues afterwards.
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(beatCalls(), 4)
+    h.close()
+  })
+
+  await astep('v2 fail-open: network error, HTTP error, bad/oversize payloads, throwing or invalid classifiers never suppress done', async () => {
+    const cases = [
+      { name: 'network error', respond: () => ({ __throw: true }) },
+      {
+        name: 'HTTP 500',
+        respond: () => ({ ok: false, status: 500, headers: { get: () => null }, text: () => Promise.resolve('{}') }),
+      },
+      {
+        name: 'HTTP 200 with ok:false',
+        respond: () => ({ ok: false, status: 200, headers: { get: () => null }, text: () => Promise.resolve('{"holder":"idle"}') }),
+      },
+      { name: 'invalid JSON', respond: () => v2Res('{not json') },
+      { name: 'JSON null', respond: () => v2Res('null') },
+      { name: 'oversized body', respond: () => v2Res({ holder: 'idle', pad: 'x'.repeat(5000) }) },
+      {
+        name: 'oversized content-length',
+        respond: () => ({ ok: true, status: 200, headers: { get: (n) => (String(n).toLowerCase() === 'content-length' ? '999999' : null) }, text: () => Promise.resolve('{"holder":"idle"}') }),
+      },
+      { name: 'missing method on response', respond: () => ({ ok: true, status: 200 }) },
+      { name: 'wrong schema', respond: () => v2Res({ something: 'else' }) },
+      { name: 'classifier throws', respond: () => v2Res({ holder: 'boom' }) },
+      { name: 'classifier returns garbage state', respond: () => v2Res({ holder: 'weird' }) },
+      { name: 'classifier returns null', respond: () => v2Res({ holder: 'null' }) },
+    ]
+    for (const c of cases) {
+      const fetchMock = v2Fetch(function (url) {
+        if (url.indexOf('/plugins/flaky/state') === 0) return c.respond()
+        return v2Res({ teams: [] })
+      })
+      const h = createHarness({ fetch: fetchMock })
+      const off = v2Register(h, {
+        id: 'flaky',
+        endpoint: '/plugins/flaky/state',
+        maxBytes: 1024,
+        classify(body) {
+          if (!body || typeof body !== 'object') return { state: 'unknown' }
+          if (body.holder === 'boom') throw new Error('bad classifier')
+          if (body.holder === 'weird') return { state: 'definitely-needs-user!!' }
+          if (body.holder === 'null') return null
+          return { state: 'idle' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      runComplete(h, 'A')
+      await microtasks(40)
+      assert.ok(fetchMock.calls.some((x) => x.url.indexOf('/plugins/flaky/state') === 0), c.name + ': adapter was probed')
+      assert.equal(h.ofType('done').length, 1, c.name + ': done is still announced (fail-open)')
+      assert.equal(h.ofType('confirm').length, 0, c.name + ': no confirmation invented')
+      assert.equal(h.ofType('error').length, 0, c.name + ': never misclassified as error')
+      off()
+      h.close()
+    }
+  })
+
+  await astep('v2 polling: repeated failures back off 1.5s→3s→6s→12s for a running session and reset after a successful read', async () => {
+    let mode = 'fail'
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/flaky/state') === 0) {
+        if (mode === 'fail') return { __throw: true }
+        return v2Res({ holder: 'idle' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    const flakyCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/flaky/state') === 0).length
+    v2Register(h, {
+      id: 'flaky', endpoint: '/plugins/flaky/state',
+      classify(body) { return body && body.holder === 'idle' ? { state: 'idle' } : { state: 'unknown' } },
+    })
+    h.addSession('A', { title: '会话甲' })
+    h.setStatus('A', { running: true })
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 1, 'first poll at +1.5s')
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 2, 'second poll at +3.0s (1.5s backoff)')
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 2, 'no poll halfway through the 3s backoff')
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 3, 'third poll at +6.0s (3s backoff)')
+    h.advance(3000)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 3, 'no poll halfway through the 6s backoff')
+    h.advance(3000)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 4, 'fourth poll at +12.0s (6s backoff)')
+    h.advance(6000)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 4, 'no poll halfway through the 12s backoff')
+    h.advance(6000)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 5, 'fifth poll at +24.0s (12s backoff)')
+    h.advance(11999)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 5, 'backoff is capped at 12s')
+    h.advance(1)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 6, 'sixth poll at +36.0s')
+    mode = 'ok'
+    h.advance(12000)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 7, 'a successful retry resets the failure counter')
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 8, 'fast cadence restored after success')
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(flakyCalls(), 9)
+    assert.equal(h.ofType('done').length, 0, 'no done card without a completed turn')
+    assert.equal(h.toasts().length, 0)
+    h.close()
+  })
+
+
+  await astep('v2 polling: ETag/If-None-Match makes unchanged adapter state cheap (304 keeps the card, no re-notify); completion gates always read fresh', async () => {
+    let tickets = true
+    let ticket = 'E-1'
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/meta/state') === 0) {
+        const inm = init.headers && init.headers['If-None-Match']
+        if (tickets && inm === '"v1"') {
+          return {
+            ok: false, status: 304,
+            headers: { get(name) { return String(name).toLowerCase() === 'etag' ? '"v1"' : null } },
+            text: () => Promise.resolve(''),
+          }
+        }
+        return v2Res({ holder: 'waiting', ticket }, { etag: '"v1"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    const metaCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/meta/state') === 0)
+    v2Register(h, {
+      id: 'meta', endpoint: '/plugins/meta/state',
+      classify(body) {
+        if (!body || typeof body !== 'object') return { state: 'unknown' }
+        if (body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+        if (body.holder === 'idle') return { state: 'idle' }
+        return { state: 'unknown' }
+      },
+    })
+    h.addSession('A', { title: '会话甲' })
+    h.setStatus('A', { running: true })
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(metaCalls().length, 1)
+    assert.equal(metaCalls()[0].init.headers, undefined, 'first read has no cached validator')
+    const confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 1)
+    const firstId = confirms[0].id
+    const notified = h.notifications.length
+    assert.equal(notified, 1)
+    // Second poll: server answers 304 because If-None-Match matches.
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(metaCalls().length, 2)
+    assert.equal(metaCalls()[1].init.headers['If-None-Match'], '"v1"')
+    assert.equal(h.ofType('confirm').length, 1, '304 keeps the existing card')
+    assert.equal(h.ofType('confirm')[0].id, firstId, 'card is not recreated on 304')
+    assert.equal(h.notifications.length, notified, '304 does not re-notify')
+    h.advance(1500)
+    await microtasks(40)
+    assert.equal(metaCalls().length, 3)
+    assert.equal(metaCalls()[2].init.headers['If-None-Match'], '"v1"')
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.notifications.length, notified)
+    // A completed turn keeps a still-waiting, already digested ticket on screen;
+    // the completion gate itself must be a fresh unconditional read (never 304).
+    tickets = false
+    const beforeGate = metaCalls().length
+    runComplete(h, 'A')
+    await microtasks(80)
+    assert.ok(metaCalls().length > beforeGate, 'gate read issued')
+    const gateCall = metaCalls()[beforeGate]
+    assert.equal(gateCall.init.headers, undefined, 'gate GET carries no If-None-Match')
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.ofType('confirm')[0].id, firstId, 'same waiting ticket keeps its existing card across the turn end')
+    assert.equal(h.notifications.length, notified, 'no duplicate OS notification for the same digested ticket')
+    // A different ticket appears while the session is still followed: it is a new signal and notifies again.
+    ticket = 'E-2'
+    h.advance(1500)
+    await microtasks(120)
+    assert.equal(metaCalls()[metaCalls().length - 1].init.headers['If-None-Match'], '"v1"', 'follow-up polls still send the cached validator')
+    const next = h.ofType('confirm')
+    assert.equal(next.length, 1, 'new requestKey replaces the old adapter confirmation')
+    assert.equal(next[0].requestKey, 'E-2')
+    assert.notEqual(next[0].id, firstId)
+    assert.ok(h.notifications.length > notified, 'a new ticket notifies again')
+    h.close()
+  })
+
+  await astep('v2 polling: multiple sessions are isolated — only active ones are probed, core pending sessions are not, same keys never duplicate, resolutions only clear their own session', async () => {
+    const waiting = new Map([['A', 'T-A'], ['B', 'T-B']])
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/hub/state') === 0) {
+        const m = /[?&]session=([^&]+)/.exec(url)
+        const sid = m ? decodeURIComponent(m[1]) : ''
+        const ticket = waiting.get(sid)
+        return v2Res(ticket ? { holder: 'waiting', ticket } : { holder: 'idle' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    const hubCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/hub/state') === 0)
+    const hubSessions = () => hubCalls().map((c) => /[?&]session=([^&]+)/.exec(c.url)[1]).sort()
+    v2Register(h, {
+      id: 'hub', endpoint: '/plugins/hub/state',
+      classify(body) {
+        if (!body || typeof body !== 'object') return { state: 'unknown' }
+        if (body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+        if (body.holder === 'idle') return { state: 'idle' }
+        return { state: 'unknown' }
+      },
+    })
+    h.addSession('A', { title: '会话甲' })
+    h.addSession('B', { title: '会话乙' })
+    h.addSession('C', { title: '会话丙' })
+    h.advance(30000)
+    await microtasks(20)
+    assert.equal(fetchMock.calls.length, 0, 'no activity → no polling at all')
+
+    h.setStatus('A', { running: true })
+    h.setStatus('B', { pendingInteraction: { kind: 'approval', key: 'core-B', title: '批准工具执行', summary: 'run shell' } })
+    h.advance(1500)
+    await microtasks(80)
+    assert.deepEqual(hubSessions(), ['A'], 'only the running session is probed; the session with a core pending prompt is left to the core channel')
+    let confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 2, 'one adapter confirmation for A plus one core confirmation for B')
+    const aCard = confirms.find((t) => t.sessionId === 'A')
+    const bCore = confirms.find((t) => t.sessionId === 'B')
+    assert.ok(aCard && bCore)
+    assert.equal(aCard.source, 'hub')
+    assert.equal(aCard.requestKey, 'T-A')
+    assert.equal(aCard.title, '会话甲')
+    assert.equal(bCore.source, null, 'core pending is never attributed to an adapter')
+    const aCardId = aCard.id
+
+    // The core prompt is answered: its card clears, and B still is not polled.
+    h.setStatus('B', { pendingInteraction: null })
+    assert.equal(h.ofType('confirm').length, 1)
+    h.advance(1500)
+    await microtasks(80)
+    assert.deepEqual(hubSessions(), ['A', 'A'], 'B has no activity to follow and is not probed')
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.ofType('confirm')[0].id, aCardId, 'same key on the next poll does not duplicate or recreate the card')
+
+    // B finishes a turn while its plugin reports a waiting ticket → adapter confirm for B.
+    runComplete(h, 'B')
+    await microtasks(100)
+    confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 2)
+    const bCard = confirms.find((t) => t.sessionId === 'B')
+    assert.ok(bCard)
+    assert.equal(bCard.source, 'hub')
+    assert.equal(bCard.requestKey, 'T-B')
+    assert.equal(bCard.title, '会话乙')
+    assert.equal(h.ofType('done').length, 0, 'a waiting adapter takes over the completion')
+    const bCardId = bCard.id
+    h.advance(1500)
+    await microtasks(120)
+    assert.deepEqual(hubSessions(), ['A', 'A', 'A', 'B', 'B'], 'both A and B are followed in the same tick (the extra B is the completion-gate read); B continues at the fast cadence because it needs the user')
+    confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 2)
+    assert.equal(confirms.find((t) => t.sessionId === 'A').id, aCardId)
+    assert.equal(confirms.find((t) => t.sessionId === 'B').id, bCardId)
+
+    // A's ticket is resolved on the server → only A's card clears.
+    waiting.delete('A')
+    h.advance(1500)
+    await microtasks(120)
+    confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 1, 'A cleared, B stays')
+    assert.equal(confirms[0].sessionId, 'B')
+    assert.equal(confirms[0].requestKey, 'T-B')
+    assert.equal(confirms[0].source, 'hub')
+
+    // A's turn completes while its adapters are idle → done for A, B untouched.
+    runComplete(h, 'A')
+    await microtasks(120)
+    assert.equal(h.ofType('done').length, 1)
+    assert.equal(h.ofType('done')[0].title, '会话甲')
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.ofType('confirm')[0].sessionId, 'B', 'completion of A never clears B confirmation')
+
+    // B's ticket resolves → its confirmation clears on the next poll; A's done card remains.
+    waiting.delete('B')
+    h.advance(1500)
+    await microtasks(120)
+    assert.equal(h.ofType('confirm').length, 0)
+    assert.equal(h.ofType('done').length, 1)
+    assert.equal(h.ofType('done')[0].title, '会话甲')
+    h.close()
+  })
+
+  await astep('v2 discovery: a plan staged only after the turn ended is still found by the low-frequency follow-up poll', async () => {
+    let teams = []
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/dsh-agent-teams/state') === 0) return v2Res({ teams })
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    h.addSession('A', { title: '团队会话' })
+    runComplete(h, 'A')
+    await microtasks(80)
+    assert.equal(h.ofType('done').length, 1, 'turn end with no team activity announces done')
+    assert.equal(h.ofType('confirm').length, 0)
+    const gateCalls = fetchMock.calls.length
+    assert.ok(gateCalls >= 1)
+    assert.equal(fetchMock.calls[0].url, '/plugins/dsh-agent-teams/state?session=A&summary=1')
+
+    // First discovery probe still sees no team activity.
+    h.advance(1500)
+    await microtasks(80)
+    const afterFirstProbe = fetchMock.calls.length
+    assert.ok(afterFirstProbe > gateCalls, 'recent session keeps a low-frequency discovery poller alive')
+    assert.equal(h.ofType('confirm').length, 0)
+
+    // The plan is staged AFTER the turn ended: no DSH status event announces it.
+    teams = TEAM_REVIEW.teams
+    h.advance(10000)
+    await microtasks(100)
+    assert.equal(fetchMock.calls.length, afterFirstProbe + 1, 'discovery poll runs about every 10s while the session is recent')
+    const confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 1, 'late staged plan is discovered without any turn event')
+    assert.equal(confirms[0].type, 'confirm')
+    assert.equal(confirms[0].source, 'team')
+    assert.equal(confirms[0].requestKey, 'team-1|awaiting_review')
+    assert.equal(confirms[0].eyebrow, '需要你确认')
+    assert.equal(confirms[0].heading, '团队方案待你确认')
+    assert.equal(confirms[0].title, '团队会话')
+    assert.equal(h.ofType('done').length, 1)
+    const teamCardId = confirms[0].id
+
+    // Known needs-user escalates to fast polling, but the same signal never duplicates.
+    h.advance(1500)
+    await microtasks(100)
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.ofType('confirm')[0].id, teamCardId)
+    h.advance(1500)
+    await microtasks(100)
+    assert.equal(h.ofType('confirm').length, 1)
+
+    // The plan is approved (staged → gone): the next poll clears the confirmation.
+    teams = []
+    h.advance(1500)
+    await microtasks(100)
+    assert.equal(h.ofType('confirm').length, 0)
+    assert.equal(h.ofType('done').length, 1)
+    h.close()
+  })
+
+  await astep('v2 discovery: the low-frequency poller stops once the recent window expires and nothing else needs following', async () => {
+    const fetchMock = v2Fetch(function () { return v2Res({ teams: [] }) })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    h.addSession('A', { title: '会话甲' })
+    runComplete(h, 'A')
+    await microtasks(80)
+    assert.equal(h.ofType('done').length, 1)
+    assert.equal(fetchMock.calls.length, 1, 'only the completion gate ran')
+    h.advance(1500)
+    await microtasks(100)
+    assert.equal(fetchMock.calls.length, 2, 'first discovery probe 1.5s after turn end')
+    for (let i = 0; i < 6; i++) {
+      h.advance(10000)
+      await microtasks(100)
+      assert.equal(fetchMock.calls.length, 3 + i, 'next discovery probe #' + (i + 2))
+    }
+    assert.equal(fetchMock.calls.length, 8)
+    assert.equal(h.pendingTimers(), 0, 'no poll timer remains after the recent window expired')
+    h.advance(120000)
+    await microtasks(60)
+    assert.equal(fetchMock.calls.length, 8, 'no polling while nothing needs following')
+    assert.equal(h.ofType('done').length, 1)
+    h.close()
+  })
+
+  await astep('v2 return + polling: auto-dismissed team confirmation records its signalKey; the next poll does not re-pop it, a new plan does', async () => {
+    let teams = TEAM_REVIEW.teams
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/dsh-agent-teams/state') === 0) return v2Res({ teams })
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    h.addSession('A', { title: '团队会话' })
+    runComplete(h, 'A')
+    await microtasks(80)
+    const confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 1)
+    assert.equal(confirms[0].source, 'team')
+    assert.equal(confirms[0].requestKey, 'team-1|awaiting_review')
+    assert.equal(fetchMock.calls[0].url, '/plugins/dsh-agent-teams/state?session=A&summary=1')
+    const callsAfterGate = fetchMock.calls.length
+
+    // Leave DSH and come back: the team confirmation is auto-dismissed.
+    h.blurWindow()
+    h.focusWindow()
+    assert.equal(h.ofType('confirm')[0].leaving, true, 'auto-dismissal starts on return')
+    h.advance(190)
+    await microtasks(120)
+    assert.equal(h.toasts().length, 0, 'auto-dismissed team confirmation is removed')
+    assert.ok(fetchMock.calls.length > callsAfterGate, 'returning triggers an immediate catch-up probe')
+    assert.equal(h.ofType('confirm').length, 0, 'the already digested team signal does not pop again on the catch-up probe')
+    assert.equal(h.ofType('done').length, 0)
+
+    const callsAfterReturn = fetchMock.calls.length
+    h.advance(1500)
+    await microtasks(120)
+    assert.ok(fetchMock.calls.length > callsAfterReturn, 'polling keeps following the session at the fast cadence')
+    assert.equal(h.ofType('confirm').length, 0, 'same signalKey stays suppressed on later polls')
+
+    // A brand new plan (new signalKey) is allowed to notify again.
+    teams = TEAM_REVIEW_B.teams
+    h.advance(1500)
+    await microtasks(120)
+    const again = h.ofType('confirm')
+    assert.equal(again.length, 1, 'new plan notifies again')
+    assert.equal(again[0].source, 'team')
+    assert.equal(again[0].requestKey, 'team-2|awaiting_review')
+    assert.equal(again[0].title, '团队会话')
+    h.close()
+  })
+
+
+  await astep('v2 polling: a still-waiting adapter confirmation survives unrelated status publishes during the same running turn; only a new turn supersedes it', async () => {
+    let waiting = true
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/ticket/state') === 0) return v2Res(waiting ? { holder: 'waiting', ticket: 'W-1' } : { holder: 'idle' })
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    v2Register(h, {
+      id: 'ticket', endpoint: '/plugins/ticket/state',
+      classify(body) {
+        if (!body || typeof body !== 'object') return { state: 'unknown' }
+        if (body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+        if (body.holder === 'idle') return { state: 'idle' }
+        return { state: 'unknown' }
+      },
+    })
+    h.addSession('A', { title: '会话甲' })
+    h.addSession('X', { title: '其它会话' })
+    h.setStatus('A', { running: true })
+    h.advance(1500)
+    await microtasks(100)
+    let confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 1)
+    assert.equal(confirms[0].source, 'ticket')
+    assert.equal(confirms[0].requestKey, 'W-1')
+    const firstId = confirms[0].id
+    const notified = h.notifications.length
+
+    // Unrelated status traffic while A is still running: a refresh for A itself and activity on another session.
+    h.setStatus('A', {})
+    h.setStatus('X', { running: true })
+    await microtasks(80)
+    confirms = h.ofType('confirm')
+    assert.equal(confirms.length, 1, 'still-waiting adapter confirmation is persistent')
+    assert.equal(confirms.filter((t) => t.sessionId === 'A')[0].id, firstId, 'same card instance, not recreated')
+    assert.equal(h.ofType('done').length, 0)
+
+    // A's turn ends while the ticket is still waiting: the confirmation suppresses done and keeps its digest.
+    runComplete(h, 'A')
+    await microtasks(120)
+    confirms = h.ofType('confirm')
+    assert.equal(confirms.filter((t) => t.sessionId === 'A').length, 1)
+    assert.equal(confirms.filter((t) => t.sessionId === 'A')[0].id, firstId)
+    assert.equal(h.ofType('done').length, 0, 'a waiting ticket still suppresses the completion')
+    assert.equal(h.notifications.length, notified, 'no re-notification for the same ticket')
+
+    // A genuinely new turn starts: the previous request is superseded. The ticket is still pending, so the
+    // completion gate announces it again as a fresh confirmation.
+    h.setStatus('A', { running: true })
+    assert.equal(h.ofType('confirm').filter((t) => t.sessionId === 'A').length, 0, 'new turn supersedes the old confirmation')
+    runComplete(h, 'A')
+    await microtasks(120)
+    confirms = h.ofType('confirm').filter((t) => t.sessionId === 'A')
+    assert.equal(confirms.length, 1, 'still pending after the new turn → announced again')
+    assert.equal(confirms[0].requestKey, 'W-1')
+    assert.notEqual(confirms[0].id, firstId, 'fresh card for the new turn')
+    assert.equal(h.ofType('done').filter((t) => t.sessionId === 'A').length, 0)
+
+    // Ticket resolved → next poll clears it.
+    waiting = false
+    h.advance(1500)
+    await microtasks(120)
+    assert.equal(h.ofType('confirm').filter((t) => t.sessionId === 'A').length, 0)
+    h.close()
+  })
+
+  // <<< V2 TESTS END
   console.log(results.join('\n'))
   if (failedCount > 0) {
     console.error('\n' + failedCount + ' engine scenario(s) FAILED.')
