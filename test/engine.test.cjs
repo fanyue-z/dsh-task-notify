@@ -2631,6 +2631,824 @@ const TEAM_REVIEW_B = {
     h.close()
   })
 
+  // ============================================ v2 repair round 2 (R1–R5)
+  // Simulates a Fetch 304 (no body) carrying a validator.
+  function v2NotModified(etag) {
+    return {
+      ok: false,
+      status: 304,
+      headers: { get(name) { return String(name).toLowerCase() === 'etag' ? etag : null } },
+      text() { return Promise.reject(new Error('304 has no body')) },
+      json() { throw new Error('304 has no body') },
+    }
+  }
+  // Simulates a streaming Fetch Response: real `body.getReader()` but no
+  // text()/json() path, and counters proving the engine read chunk-by-chunk.
+  function v2StreamRes(chunks, headers, track) {
+    const hmap = headers || {}
+    return {
+      ok: true,
+      status: 200,
+      headers: {
+        get(name) {
+          const k = String(name).toLowerCase()
+          if (Object.prototype.hasOwnProperty.call(hmap, k)) return hmap[k]
+          return null
+        },
+      },
+      body: {
+        cancel() { track.cancelled += 1; return Promise.resolve() },
+        getReader() {
+          let i = 0
+          return {
+            read() {
+              track.reads += 1
+              if (i < chunks.length) return Promise.resolve({ done: false, value: chunks[i++] })
+              return Promise.resolve({ done: true, value: undefined })
+            },
+            cancel() { track.cancelled += 1; return Promise.resolve() },
+          }
+        },
+      },
+      text() { track.textCalls += 1; throw new Error('text() must never be called for a streaming body') },
+      json() { track.jsonCalls += 1; throw new Error('json() must never be called for a streaming body') },
+    }
+  }
+
+  await astep('v2 return: a blur that only moves focus into a same-page iframe is not leaving; a real blur→focus still dismisses', async () => {
+    const h = createHarness({ fakeTimers: true })
+    try {
+      h.addSession('A', { title: '会话甲' })
+      runComplete(h, 'A')
+      assert.equal(h.toasts().length, 1)
+      assert.equal(h.notifications.length, 1)
+      const win = h.listenerCounts().win
+      // Same-page iframe takes focus: window 'blur' fires, but the document keeps focus.
+      h.document.activeElement = { tagName: 'IFRAME' }
+      win.dispatch('blur', { type: 'blur' })
+      h.advance(500)
+      assert.equal(h.toasts()[0].leaving, false, 'iframe blur must not start dismissal')
+      h.focusWindow()
+      h.advance(500)
+      assert.equal(h.toasts().length, 1, 'iframe round-trip keeps the card')
+      assert.equal(h.toasts()[0].collapsed, false)
+      assert.equal(h.toasts()[0].leaving, false)
+      assert.equal(h.notifications[0].closed, false, 'iframe round-trip does not close the OS toast')
+
+      // Only an iframe active element is ignored while the document is focused.
+      h.document.activeElement = { tagName: 'DIV' }
+      win.dispatch('blur', { type: 'blur' })
+      h.focusWindow()
+      assert.equal(h.toasts()[0].leaving, true, 'a non-iframe blur counts as leaving')
+      h.advance(190)
+      assert.equal(h.toasts().length, 0)
+      assert.equal(h.notifications[0].closed, true)
+
+      // Real blur (document.hasFocus() === false), even if activeElement still says IFRAME.
+      h.document.activeElement = { tagName: 'IFRAME' }
+      runComplete(h, 'A')
+      const card = h.toasts()[0]
+      assert.ok(card, 'second completion raised a card')
+      const notif = h.notifications[h.notifications.length - 1]
+      h.blurWindow()
+      h.advance(500)
+      assert.equal(h.toasts().length, 1, 'card stays while the user is away')
+      assert.equal(card.leaving, false)
+      h.focusWindow()
+      assert.equal(h.toasts()[0].leaving, true, 'a real blur→focus auto-dismisses')
+      assert.equal(notif.closed, true, 'the OS toast is closed on return')
+      h.advance(190)
+      assert.equal(h.toasts().length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2 polling ETag: 304 replays the cached waiting signal for the same generation; core pending preemption retires the validator so the adapter confirmation returns after core clears', async () => {
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/meta/state') === 0) {
+        if (init.headers && init.headers['If-None-Match'] === '"v1"') return v2NotModified('"v1"')
+        return v2Res({ holder: 'waiting', ticket: 'E-1' }, { etag: '"v1"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const metaCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/meta/state') === 0)
+      v2Register(h, {
+        id: 'meta', endpoint: '/plugins/meta/state',
+        classify(body) {
+          if (!body || typeof body !== 'object') return { state: 'unknown' }
+          if (body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+          if (body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(120)
+      let calls = metaCalls()
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].init.headers, undefined, 'first probe is unconditional')
+      let confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1)
+      assert.equal(confirms[0].source, 'meta')
+      assert.equal(confirms[0].requestKey, 'E-1')
+      const firstId = confirms[0].id
+      const notified = h.notifications.length
+
+      h.advance(1500)
+      await microtasks(120)
+      calls = metaCalls()
+      assert.equal(calls.length, 2, 'second probe runs with the cached validator')
+      assert.equal(calls[1].init.headers['If-None-Match'], '"v1"')
+      confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1, 'a 304 replays the cached signal without duplicating the card')
+      assert.equal(confirms[0].id, firstId)
+      assert.equal(h.notifications.length, notified)
+
+      // A new core pending interaction preempts the adapter confirmation.
+      h.setStatus('A', { pendingInteraction: { kind: 'approval', key: 'core-1', title: '等待审批', summary: '请批准该操作' } })
+      confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1, 'only the core confirmation remains on screen')
+      assert.equal(confirms[0].source || null, null)
+      assert.equal(confirms[0].requestKey, 'core-1')
+      const callsWhileCore = metaCalls().length
+      h.advance(1500)
+      await microtasks(100)
+      assert.equal(metaCalls().length, callsWhileCore, 'no adapter probe while core pending owns the session')
+
+      // Core pending resolved: the still-waiting adapter signal must come back on the next poll.
+      h.setStatus('A', { pendingInteraction: undefined })
+      assert.equal(h.ofType('confirm').length, 0)
+      h.advance(1500)
+      await microtasks(140)
+      calls = metaCalls()
+      assert.equal(calls.length, callsWhileCore + 1)
+      assert.equal(calls[calls.length - 1].init.headers, undefined, 'validator was retired with the preempted generation → fresh unconditional GET')
+      confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1, 'adapter confirmation is restored after core pending clears')
+      assert.equal(confirms[0].source, 'meta')
+      assert.equal(confirms[0].requestKey, 'E-1')
+      assert.ok(h.notifications.length > notified, 'restored confirmation notifies again as a fresh generation')
+      const restoredId = confirms[0].id
+
+      // The fresh generation cached its validator again: 304 keeps the restored card alive.
+      h.advance(1500)
+      await microtasks(120)
+      calls = metaCalls()
+      assert.equal(calls[calls.length - 1].init.headers['If-None-Match'], '"v1"')
+      assert.equal(h.ofType('confirm').length, 1)
+      assert.equal(h.ofType('confirm')[0].id, restoredId)
+    } finally { h.close() }
+  })
+
+  await astep('v2 polling ETag: a stale 304 from an in-flight poll is ignored after the card generation changes; the next poll reads fresh and announces', async () => {
+    let releaseConditional = null
+    let conditionalRequests = 0
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/meta/state') === 0) {
+        if (init.headers && init.headers['If-None-Match'] === '"v1"') {
+          conditionalRequests += 1
+          return new Promise(function (resolve) {
+            releaseConditional = function () { resolve(v2NotModified('"v1"')) }
+          })
+        }
+        return v2Res({ holder: 'waiting', ticket: 'E-1' }, { etag: '"v1"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const metaCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/meta/state') === 0)
+      v2Register(h, {
+        id: 'meta', endpoint: '/plugins/meta/state',
+        classify(body) {
+          if (!body || typeof body !== 'object') return { state: 'unknown' }
+          if (body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+          if (body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(120)
+      assert.equal(h.ofType('confirm').length, 1)
+      h.advance(1500)
+      await microtasks(50)
+      assert.equal(conditionalRequests, 1, 'conditional poll is in flight')
+      assert.equal(typeof releaseConditional, 'function')
+
+      // A new turn starts while that 304 is still pending: it retires the confirmation generation.
+      h.setStatus('A', { running: false })
+      await microtasks(8)
+      assert.equal(h.ofType('done').length, 0, 'no turn actually completed')
+      h.setStatus('A', { running: true })
+      assert.equal(h.ofType('confirm').length, 0, 'new turn retired the old card')
+      releaseConditional()
+      await microtasks(140)
+      assert.equal(h.ofType('confirm').length, 0, 'stale 304 must not replay the old generation signal')
+
+      h.advance(1500)
+      await microtasks(140)
+      const calls = metaCalls()
+      assert.equal(calls.length, 3)
+      assert.equal(calls[2].init.headers, undefined, 'validator was cleared with the retired generation → fresh GET')
+      const confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1)
+      assert.equal(confirms[0].source, 'meta')
+      assert.equal(confirms[0].requestKey, 'E-1')
+    } finally { h.close() }
+  })
+
+  await astep('v2 adapter lifecycle: unregistering a still-busy adapter clears its state and releases the completion it was deferring', async () => {
+    let holder = 'busy'
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/hold/state') === 0) return v2Res({ holder })
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const holdCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/hold/state') === 0).length
+      const unregister = v2Register(h, {
+        id: 'hold', endpoint: '/plugins/hold/state',
+        classify(body) {
+          if (body && body.holder === 'busy') return { state: 'busy' }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(120)
+      assert.equal(holdCalls(), 1)
+      runComplete(h, 'A')
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 0, 'busy adapter defers the completion')
+      assert.equal(h.ofType('error').length, 0)
+      const callsBefore = holdCalls()
+      assert.ok(callsBefore >= 2, 'the turn-end gate also asked the busy adapter')
+      unregister()
+      await microtasks(30)
+      const done = h.ofType('done')
+      assert.equal(done.length, 1, 'unregistering the busy adapter fail-opens and announces the deferred completion')
+      assert.equal(done[0].sessionId, 'A')
+      assert.equal(done[0].title, '会话甲')
+      h.advance(5000)
+      await microtasks(30)
+      assert.equal(holdCalls(), callsBefore, 'no probe after unregister')
+      assert.equal(h.ofType('done').length, 1, 'no duplicate completion')
+      assert.equal(h.ofType('error').length, 0)
+      holder = 'idle'
+    } finally { h.close() }
+  })
+
+  await astep('v2 adapter lifecycle: a session leaving the list clears its adapter state, pollers and cached validator; re-adding it idle polls nothing and a fresh run notifies the same key again', async () => {
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/ward/state') === 0) {
+        if (init.headers && init.headers['If-None-Match'] === '"v-ward"') return v2NotModified('"v-ward"')
+        return v2Res({ holder: 'waiting', ticket: 'W-1' }, { etag: '"v-ward"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const wardCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/ward/state') === 0)
+      v2Register(h, {
+        id: 'ward', endpoint: '/plugins/ward/state',
+        classify(body) {
+          if (!body || typeof body !== 'object') return { state: 'unknown' }
+          if (body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+          if (body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(120)
+      assert.equal(wardCalls().length, 1)
+      assert.equal(wardCalls()[0].init.headers, undefined)
+      assert.equal(h.ofType('confirm').filter((t) => t.source === 'ward').length, 1)
+      h.advance(1500)
+      await microtasks(120)
+      let calls = wardCalls()
+      assert.equal(calls.length, 2)
+      assert.equal(calls[1].init.headers['If-None-Match'], '"v-ward"', 'the validator was cached for this generation')
+      assert.equal(h.ofType('confirm').filter((t) => t.source === 'ward').length, 1)
+
+      h.setStatus('A', { running: false })
+      await microtasks(8)
+      h.removeSession('A')
+      await microtasks(30)
+      assert.equal(h.ofType('confirm').length, 0, 'the confirmation card leaves with its session')
+      const callsAfterRemove = wardCalls().length
+
+      // The status entry for A is still idle/running=false. Re-adding it must not revive any stale hint.
+      h.addSession('A', { title: '会话甲' })
+      await microtasks(30)
+      h.advance(30000)
+      await microtasks(40)
+      assert.equal(wardCalls().length, callsAfterRemove, 'no stale fast/discovery polling for the re-added idle session')
+      assert.equal(h.ofType('confirm').length, 0)
+
+      // A fresh turn starts: the first probe is unconditional and the still-waiting request notifies again.
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(140)
+      calls = wardCalls()
+      assert.equal(calls.length, callsAfterRemove + 1)
+      assert.equal(calls[calls.length - 1].init.headers, undefined, 'cached validator was cleared with the removed session')
+      const confirms = h.ofType('confirm').filter((t) => t.source === 'ward')
+      assert.equal(confirms.length, 1, 'same key may notify again after the old session left')
+      assert.equal(confirms[0].requestKey, 'W-1')
+      assert.equal(h.ofType('done').length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2 adapter lifecycle: removing a session with a deferred failed completion drops the queued reminder and its stale busy state', async () => {
+    let holder = 'busy'
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/holdfail/state') === 0) return v2Res({ holder })
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const holdCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/holdfail/state') === 0).length
+      v2Register(h, {
+        id: 'holdfail', endpoint: '/plugins/holdfail/state',
+        classify(body) {
+          if (body && body.holder === 'busy') return { state: 'busy' }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(120)
+      assert.equal(holdCalls(), 1)
+      runComplete(h, 'A', true)
+      await microtasks(160)
+      assert.equal(h.ofType('error').length, 0, 'busy defers the failed completion')
+      assert.equal(h.ofType('done').length, 0)
+      const notified = h.notifications.length
+      h.removeSession('A')
+      await microtasks(30)
+      assert.equal(h.ofType('error').length, 0)
+      assert.equal(h.ofType('done').length, 0)
+
+      holder = 'idle'
+      h.addSession('A', { title: '会话甲' })
+      await microtasks(30)
+      const callsAfterAdd = holdCalls()
+      h.advance(30000)
+      await microtasks(60)
+      assert.equal(holdCalls(), callsAfterAdd, 'a removed session keeps no busy state that would restart polling')
+      assert.equal(h.ofType('error').length, 0, 'a completion deferred before removal is never delivered after re-adding')
+      assert.equal(h.ofType('done').length, 0)
+      assert.equal(h.notifications.length, notified)
+    } finally { h.close() }
+  })
+
+  await astep('v2 polling failure: after three consecutive failures a busy adapter is demoted to unknown and releases the queued failed completion; polling backs off to discovery', async () => {
+    let mode = 'busy'
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/flaky/state') === 0) {
+        if (mode === 'down') return { __throw: true }
+        return v2Res({ holder: 'busy' }, { etag: '"b1"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const flakyCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/flaky/state') === 0)
+      v2Register(h, {
+        id: 'flaky', endpoint: '/plugins/flaky/state',
+        classify(body) {
+          if (body && body.holder === 'busy') return { state: 'busy' }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(flakyCalls().length, 1, 'first poll sees busy')
+      assert.equal(h.ofType('error').length, 0)
+      runComplete(h, 'A', true)
+      await microtasks(160)
+      assert.equal(flakyCalls().length, 2, 'turn-end gate also asked (busy)')
+      assert.equal(h.ofType('error').length, 0, 'busy defers the failed completion')
+      assert.equal(h.ofType('done').length, 0)
+
+      // The next scheduled poll (1.5s later) starts failing.
+      mode = 'down'
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(flakyCalls().length, 3, 'first failing poll')
+      assert.equal(h.ofType('error').length, 0, 'one failure only backs off; busy still trusted')
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(flakyCalls().length, 4, 'second failing poll after 1.5s backoff')
+      assert.equal(h.ofType('error').length, 0, 'two failures still trust last known busy')
+      h.advance(3000)
+      await microtasks(160)
+      assert.equal(flakyCalls().length, 5, 'third failing poll after 3s backoff')
+      const errs = h.ofType('error')
+      assert.equal(errs.length, 1, 'third consecutive failure demotes busy→unknown and fail-opens the queued error')
+      assert.equal(errs[0].sessionId, 'A')
+      assert.equal(errs[0].title, '会话甲')
+      assert.equal(h.ofType('done').length, 0)
+
+      // No more fast retries once the stale busy hint is no longer trusted.
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(flakyCalls().length, 5, 'no fast polling after demotion')
+      h.advance(8500)
+      await microtasks(160)
+      assert.equal(flakyCalls().length, 6, 'a single discovery poll runs 10s after the demoting failure')
+      assert.equal(h.ofType('error').length, 1, 'later failures never duplicate the completion')
+      assert.equal(h.ofType('done').length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2 polling failure: unknown answers never clear a confirmation card already on screen', async () => {
+    let mode = 'waiting'
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/soft/state') === 0) {
+        if (mode === 'down') return { __throw: true }
+        if (init.headers && init.headers['If-None-Match'] === '"s1"') return v2NotModified('"s1"')
+        return v2Res({ holder: 'waiting', ticket: 'S-1' }, { etag: '"s1"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const softCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/soft/state') === 0).length
+      v2Register(h, {
+        id: 'soft', endpoint: '/plugins/soft/state',
+        classify(body) {
+          if (body && body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(120)
+      const first = h.ofType('confirm')
+      assert.equal(first.length, 1)
+      assert.equal(first[0].source, 'soft')
+      const firstId = first[0].id
+      const notified = h.notifications.length
+
+      mode = 'down'
+      h.advance(1500)
+      await microtasks(140) // failure 1
+      h.advance(1500)
+      await microtasks(140) // failure 2
+      h.advance(3000)
+      await microtasks(160) // failure 3 → needs-user demoted to unknown
+      assert.equal(softCalls(), 4)
+      let confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1, 'a demoted needs-user signal leaves the visible card untouched')
+      assert.equal(confirms[0].id, firstId)
+      assert.equal(h.notifications.length, notified, 'no duplicate notification while demoted')
+
+      // Recovery: a fresh 304 replays the same signal; the same request is still digested (no re-pop).
+      mode = 'waiting'
+      h.advance(6000)
+      await microtasks(160)
+      assert.equal(softCalls(), 5, 'fast cadence continues while a confirmation card is on screen')
+      confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1)
+      assert.equal(confirms[0].id, firstId)
+      assert.equal(h.notifications.length, notified)
+    } finally { h.close() }
+  })
+
+  await astep('v2 streamed response: an oversized chunked body is cancelled and aborted at the byte limit without reading further or calling text()', async () => {
+    const enc = new TextEncoder()
+    const chunks = [
+      enc.encode('{"holder":"waiting","ticket":"W-1","pad":"'),
+      enc.encode('x'.repeat(700)),
+      enc.encode('y'.repeat(700)),
+      enc.encode('"}'),
+    ]
+    const track = { reads: 0, cancelled: 0, textCalls: 0, jsonCalls: 0 }
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/huge/state') === 0) return v2StreamRes(chunks, {}, track)
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      v2Register(h, {
+        id: 'huge', endpoint: '/plugins/huge/state', maxBytes: 1024,
+        classify(body) {
+          if (body && body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      runComplete(h, 'A')
+      await microtasks(300)
+      assert.equal(track.reads, 3, 'reads only until the third chunk crosses maxBytes')
+      assert.equal(track.cancelled, 1, 'reader is cancelled at the limit')
+      assert.equal(track.textCalls, 0, 'res.text() is never used')
+      assert.equal(track.jsonCalls, 0, 'res.json() is never used')
+      const call = fetchMock.calls.filter((c) => c.url.indexOf('/plugins/huge/state') === 0)[0]
+      assert.ok(call && call.init.signal, 'request got an abort signal')
+      assert.equal(call.init.signal.aborted, true, 'underlying request is aborted')
+      assert.equal(h.ofType('confirm').length, 0, 'an oversized payload is never classified')
+      assert.equal(h.ofType('done').length, 1, 'the adapter read fails open to unknown → completion announced')
+      assert.equal(h.ofType('error').length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2 streamed response: a lying Content-Length cannot bypass the streaming byte bound, and invalid/over-limit Content-Length values are cancelled and aborted without a body read', async () => {
+    const enc = new TextEncoder()
+    const waitingPayload = '{"holder":"waiting","ticket":"W-1","pad":"' + 'x'.repeat(1500) + '"}'
+    {
+      const track = { reads: 0, cancelled: 0, textCalls: 0, jsonCalls: 0 }
+      const fetchMock = v2Fetch(function (url) {
+        if (url.indexOf('/plugins/lying/state') === 0) return v2StreamRes([enc.encode(waitingPayload)], { 'content-length': '10' }, track)
+        return v2Res({ teams: [] })
+      })
+      const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+      try {
+        v2Register(h, {
+          id: 'lying', endpoint: '/plugins/lying/state', maxBytes: 1024,
+          classify(body) {
+            if (body && body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+            return { state: 'unknown' }
+          },
+        })
+        h.addSession('A', { title: '会话甲' })
+        runComplete(h, 'A')
+        await microtasks(300)
+        assert.equal(track.reads, 1, 'the oversized chunk is read once then rejected')
+        assert.equal(track.cancelled, 1, 'stream cancelled although Content-Length claimed 10 bytes')
+        assert.equal(track.textCalls, 0)
+        assert.equal(track.jsonCalls, 0)
+        const call = fetchMock.calls.filter((c) => c.url.indexOf('/plugins/lying/state') === 0)[0]
+        assert.ok(call && call.init.signal)
+        assert.equal(call.init.signal.aborted, true)
+        assert.equal(h.ofType('confirm').length, 0, 'never classified from an oversized streamed body')
+        assert.equal(h.ofType('done').length, 1, 'fail-open to unknown')
+      } finally { h.close() }
+    }
+
+    const invalidLengths = ['abc', '-1', '1.5', '1e3', '12, 12', '', '9'.repeat(20), '4096']
+    for (const badLength of invalidLengths) {
+      const track = { reads: 0, cancelled: 0, textCalls: 0, jsonCalls: 0 }
+      const fetchMock = v2Fetch(function (url) {
+        if (url.indexOf('/plugins/badlen/state') === 0) {
+          return v2StreamRes([enc.encode('{"holder":"waiting","ticket":"W-1"}')], { 'content-length': badLength }, track)
+        }
+        return v2Res({ teams: [] })
+      })
+      const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+      try {
+        v2Register(h, {
+          id: 'badlen', endpoint: '/plugins/badlen/state', maxBytes: 1024,
+          classify(body) {
+            if (body && body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+            return { state: 'unknown' }
+          },
+        })
+        h.addSession('A', { title: '会话甲' })
+        runComplete(h, 'A')
+        await microtasks(140)
+        const label = 'Content-Length=' + JSON.stringify(badLength)
+        assert.equal(track.reads, 0, label + ': body must not be read')
+        assert.equal(track.cancelled, 1, label + ': the unread body is cancelled')
+        assert.equal(track.textCalls, 0, label + ': no text()')
+        assert.equal(track.jsonCalls, 0, label + ': no json()')
+        const call = fetchMock.calls.filter((c) => c.url.indexOf('/plugins/badlen/state') === 0)[0]
+        assert.ok(call && call.init.signal, label + ': request got an abort signal')
+        assert.equal(call.init.signal.aborted, true, label + ': the rejected response is aborted')
+        assert.equal(h.ofType('confirm').length, 0, label + ': not classified')
+        assert.equal(h.ofType('done').length, 1, label + ': fail-open to unknown')
+      } finally { h.close() }
+    }
+  })
+
+  await astep('v2 streamed response: multi-byte UTF-8 JSON split across small chunks decodes and classifies correctly', async () => {
+    const payload = { holder: 'waiting', ticket: '工单-1', note: '请确认🚀' }
+    const bytes = new TextEncoder().encode(JSON.stringify(payload))
+    const chunks = [bytes.slice(0, 1), bytes.slice(1, 5), bytes.slice(5, 14), bytes.slice(14, 31), bytes.slice(31)]
+    const track = { reads: 0, cancelled: 0, textCalls: 0, jsonCalls: 0 }
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/chunked/state') === 0) return v2StreamRes(chunks, {}, track)
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      v2Register(h, {
+        id: 'chunked', endpoint: '/plugins/chunked/state', maxBytes: 1024,
+        classify(body) {
+          if (!body || typeof body !== 'object') return { state: 'unknown' }
+          if (body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket, title: '工单待确认', detail: body.note }
+          if (body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(300)
+      assert.equal(track.reads, chunks.length + 1, 'read every chunk then the done sentinel')
+      assert.equal(track.cancelled, 0)
+      assert.equal(track.textCalls, 0)
+      assert.equal(track.jsonCalls, 0)
+      const confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1, 'chunked UTF-8 body classified')
+      assert.equal(confirms[0].source, 'chunked')
+      assert.equal(confirms[0].requestKey, '工单-1')
+      assert.equal(confirms[0].heading, '工单待确认')
+      assert.equal(confirms[0].detail, '请确认🚀')
+      assert.equal(confirms[0].title, '会话甲')
+      const call = fetchMock.calls.filter((c) => c.url.indexOf('/plugins/chunked/state') === 0)[0]
+      assert.equal(call.init.signal.aborted, false)
+    } finally { h.close() }
+  })
+
+  await astep('v2 streamed response: a reader that stalls past timeoutMs is cancelled and aborted, then treated as unknown (fail-open)', async () => {
+    const track = { reads: 0, cancelled: 0, textCalls: 0, jsonCalls: 0 }
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/stall/state') === 0) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get() { return null } },
+          body: {
+            getReader() {
+              return {
+                read() { track.reads += 1; return new Promise(function () {}) },
+                cancel() { track.cancelled += 1; return Promise.resolve() },
+              }
+            },
+          },
+          text() { track.textCalls += 1; throw new Error('text() must not be called') },
+          json() { track.jsonCalls += 1; throw new Error('json() must not be called') },
+        }
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      v2Register(h, {
+        id: 'stall', endpoint: '/plugins/stall/state', timeoutMs: 500, maxBytes: 1024,
+        classify() { return { state: 'idle' } },
+      })
+      h.addSession('A', { title: '会话甲' })
+      runComplete(h, 'A')
+      await microtasks(80)
+      assert.equal(track.reads, 1, 'reader waits for the first chunk')
+      assert.equal(h.ofType('done').length, 0, 'completion is still pending while waiting for the adapter')
+      const call = fetchMock.calls.filter((c) => c.url.indexOf('/plugins/stall/state') === 0)[0]
+      assert.ok(call && call.init.signal)
+      assert.equal(call.init.signal.aborted, false)
+      h.advance(499)
+      await microtasks(30)
+      assert.equal(h.ofType('done').length, 0, 'not timed out before 500ms')
+      assert.equal(track.cancelled, 0)
+      h.advance(1)
+      await microtasks(140)
+      assert.equal(track.cancelled, 1, 'timeout cancels the pending reader')
+      assert.equal(track.reads, 1, 'no further read is issued after cancellation')
+      assert.equal(track.textCalls, 0)
+      assert.equal(track.jsonCalls, 0)
+      assert.equal(call.init.signal.aborted, true, 'timeout aborts the request')
+      assert.equal(h.ofType('done').length, 1, 'a timed-out adapter is unknown → completion is fail-open')
+      assert.equal(h.ofType('confirm').length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2 adapter lifecycle: unregistering clears digested state so re-registering the same adapter id notifies the same requestKey again', async () => {
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/rebind/state') === 0) {
+        if (init.headers && init.headers['If-None-Match'] === '"r-1"') return v2NotModified('"r-1"')
+        return v2Res({ holder: 'waiting', ticket: 'R-1' }, { etag: '"r-1"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const calls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/rebind/state') === 0)
+      const descriptor = {
+        id: 'rebind', endpoint: '/plugins/rebind/state',
+        classify(body) {
+          if (body && body.holder === 'waiting') return { state: 'needs-user', requestKey: body.ticket }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      }
+      let unregister = v2Register(h, descriptor)
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(calls().length, 1)
+      assert.equal(h.ofType('confirm').length, 1)
+      assert.equal(h.ofType('confirm')[0].requestKey, 'R-1')
+
+      // Return to DSH auto-dismisses the card and digests the signal key.
+      h.blurWindow()
+      h.focusWindow()
+      h.advance(250)
+      await microtasks(30)
+      assert.equal(h.ofType('confirm').length, 0, 'the confirmation faded out on return')
+
+      // While the adapter stays registered its poller replays 304 for the same
+      // generation; the digested key suppresses any immediate re-pop.
+      h.advance(1500)
+      await microtasks(140)
+      assert.ok(calls().length >= 2, 'the still-waiting adapter was polled again')
+      assert.equal(calls()[1].init.headers['If-None-Match'], '"r-1"', 'validator was cached for this generation')
+      assert.equal(h.ofType('confirm').length, 0, 'an auto-dismissed key is not re-announced while registered')
+
+      unregister()
+      await microtasks(30)
+      // Unregistering retires the adapter state. A fresh registration of the
+      // same id is a new integration: the old digest/validator must not silence it.
+      unregister = v2Register(h, descriptor)
+      const before = calls().length
+      h.advance(1500)
+      await microtasks(160)
+      const after = calls()
+      assert.ok(after.length > before, 'the re-registered adapter probes the running session again')
+      assert.equal(after[after.length - 1].init.headers, undefined, 'the old validator was cleared with the unregistered adapter')
+      const confirms = h.ofType('confirm')
+      assert.equal(confirms.length, 1, 'the same requestKey notifies again after unregister → re-register')
+      assert.equal(confirms[0].source, 'rebind')
+      assert.equal(confirms[0].requestKey, 'R-1')
+      unregister()
+    } finally { h.close() }
+  })
+
+  await astep('v2 polling failure: routine status publishes never shorten an active failure backoff', async () => {
+    let mode = 'busy'
+    const fetchMock = v2Fetch(function (url) {
+      if (url.indexOf('/plugins/jitter/state') === 0) {
+        if (mode === 'down') return { __throw: true }
+        return v2Res({ holder: 'busy' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const calls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/jitter/state') === 0).length
+      v2Register(h, {
+        id: 'jitter', endpoint: '/plugins/jitter/state',
+        classify(body) {
+          if (body && body.holder === 'busy') return { state: 'busy' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(calls(), 1, 'first poll sees busy')
+
+      mode = 'down'
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(calls(), 2, 'first failure after the regular 1.5s interval')
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(calls(), 3, 'second failure after the 1.5s backoff')
+
+      // A routine publish while the 3s backoff is running must not pull the
+      // next probe forward to now + fast interval.
+      h.setStatus('A', { running: true })
+      await microtasks(30)
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(calls(), 3, 'status publish did not shorten the 3s backoff back to 1.5s')
+      h.advance(1500)
+      await microtasks(160)
+      assert.equal(calls(), 4, 'third failure runs only after the full 3s backoff')
+
+      // The next backoff is 6s; another publish must not shorten it either.
+      h.setStatus('A', { running: true })
+      await microtasks(30)
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(calls(), 4, 'status publish did not shorten the 6s backoff')
+      h.advance(4500)
+      await microtasks(160)
+      assert.equal(calls(), 5, 'fourth failure runs only after the full 6s backoff')
+      assert.equal(h.ofType('done').length, 0, 'a running turn never emits a completion from polling failures')
+      assert.equal(h.ofType('error').length, 0)
+    } finally { h.close() }
+  })
+
   // <<< V2 TESTS END
   console.log(results.join('\n'))
   if (failedCount > 0) {

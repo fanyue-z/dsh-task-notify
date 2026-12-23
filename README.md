@@ -92,7 +92,7 @@ const unregister = window.dshTaskNotify.registerWaitingAdapter({
 | `classify(body, ctx)` | 是 | 把（经 `select` 处理后的）响应体分类为 WaitingSignal；抛错、返回非法状态都按 `unknown` 处理。非 2xx、解析失败、超时同理 |
 | `select(body, ctx)` | 否 | classify 前的纯函数预处理（例如从大响应中挑出本会话子对象），抛错按 `unknown` |
 | `timeoutMs` | 否 | 默认 2500，夹取到 500–5000；超时中止请求并按 `unknown` 处理 |
-| `maxBytes` | 否 | 默认 64 KiB，夹取到 1 KiB–256 KiB；`Content-Length` 超限、解码后文本字节数超限都按 `unknown` 拒绝 |
+| `maxBytes` | 否 | 默认 64 KiB，夹取到 1 KiB–256 KiB；响应体按字节流式读取，实际读取字节数超过上限立即取消读取并中止请求、按 `unknown` 拒绝（不信任 `Content-Length` 声明）；非空且超限或非法（非纯十进制非负整数、超过安全上限）的 `Content-Length` 在读取响应体前直接按 `unknown` 拒绝；缺失（如 chunked）时依赖实际字节计数 |
 
 **WaitingSignal 与状态语义**
 
@@ -109,8 +109,9 @@ const unregister = window.dshTaskNotify.registerWaitingAdapter({
 
 **引擎的校验与省流**
 
-- 每个适配器+会话独立探测；只发 `GET`，首轮成功后缓存响应 `ETag`，后续轮询携带 `If-None-Match`，`304` 视为「状态未变」的成功结果，不重复解析/不重弹；回合结束或启动/重连的**门控读取不使用条件请求**，保证看到最新状态。响应既支持 `.text()` 也支持 `.json()`（无 `fetch` 时优雅降级为 `unknown`）。
-- 单适配器单会话同时只有一个 in-flight 请求（合并，不叠加）；响应统一做超时、`maxBytes`（含 `Content-Length` 与解码后大小）与状态白名单校验。`timeoutMs`、`maxBytes` 夹取上限见上表。
+- 每个适配器+会话独立探测；只发 `GET`，首轮成功后缓存响应 `ETag`，后续轮询携带 `If-None-Match`，`304` 视为「状态未变」的成功结果：在同一「会话×适配器世代」且缓存信号有效时重放上一次已校验的 WaitingSignal，不重复解析/不重弹；回合结束或启动/重连的**门控读取不使用条件请求**，保证看到最新状态；核心待确认抢占、新回合、注销适配器或会话移除等使世代失效时会作废旧 validator 与缓存信号，下一次读取换取新 validator，旧的在途 `304` 不会把过期的确认卡带回来。
+- 响应使用标准 Fetch `response.body.getReader()` **分块流式读取**并按字节累计，超过 `maxBytes` 立即 `reader.cancel()` 并中止请求（AbortController），不再读剩余分块、也不调用 `response.text()`/`response.json()`；通过上限后才做 UTF-8 解码与 JSON 解析。`Content-Length` 先做严格校验并作为额外早期拒绝条件，但绝不用它代替实际字节计数。只有不带可读 `body` 的旧式响应对象才走 `text()/json()` 兼容回退，回退结果同样先校验字节上限。所有读取路径共享 `timeoutMs`；超时会中止请求并取消正在等待的 reader，按 `unknown` 处理。对非 2xx、非法/超限 `Content-Length` 或不支持流式读取的非空响应体，在早期拒绝时同样取消尚未读取的响应体并中止请求，不读取任何分块。
+- 单适配器单会话同时只有一个 in-flight 请求（合并，不叠加）；响应统一做超时、`maxBytes`、严格 `Content-Length` 校验与状态白名单校验。`timeoutMs`、`maxBytes` 夹取上限见上表。
 - 这是**显式 opt-in** 的适配器机制：没有任意路由扫描、没有包/源码扫描、没有对回复文字做猜测。既未接入核心待处理交互协议、也没有注册适配器的插件，本插件**无法自动识别**它是否在等人或在处理中。适配器不读取或修改第三方插件状态，只做只读 GET。
 
 ### 内置适配器 `agent-teams`
@@ -138,7 +139,8 @@ const unregister = window.dshTaskNotify.registerWaitingAdapter({
 - **低频发现 10 s**：最近 60 s 内有过活动（running 变化、回合结束门控、适配器 `needs-user`/`busy` 等）的根会话，在它不处于上面快速状态时，以 10 s 间隔探测一次，覆盖「对话回合已经结束之后，团队才进入 `staged` + `awaiting_review`」这类完成门控错过的窗口。窗口结束后若仍无 `busy`/`needs-user`/确认卡，就停止轮询，不空转；没有活动、没有卡、没有等待的会话不会被探测。
 - 页面隐藏（`document.hidden`）时暂停轮询计时；重新可见或重新聚焦时立刻补探到期会话（返回 DSH 自动收起后也会立即补探）。仅失焦但页面仍可见时轮询不暂停。
 - 每适配器+会话同时至多一个 in-flight 请求；`running` 停止/会话移除/总开关关闭/核心 pending 出现时停止或暂不探测（核心优先）。
-- 失败退避：连续失败（含超时、网络错误、非 2xx、非法响应）后重试间隔 1.5 s → 3 s → 6 s → 12 s 封顶，成功或 `304` 后归零。失败只影响该适配器该会话的节奏，不影响其他适配器/会话，也不会阻断完成/异常提醒（`unknown` fail-open）。
+- 失败退避：连续失败（含超时、网络错误、非 2xx、非法响应）后重试间隔 1.5 s → 3 s → 6 s → 12 s 封顶，成功或 `304` 后归零。常规的状态/会话列表发布（`refreshPolling`）可以让健康的 poller 采用当前节奏，但**不会缩短正在进行的失败退避**；只有该适配器该会话探测成功（或 `304`）或重新注册后，才恢复基础节奏。失败只影响该适配器该会话的节奏，不影响其他适配器/会话，也不会阻断完成/异常提醒（`unknown` fail-open）。连续失败达到 3 次时，该适配器对该会话的 `busy` / `needs-user` 旧状态不再可信，降级为 `unknown`：正在等待的延迟完成/异常立即按 fail-open 交付一次，快速轮询停止（若没有 `running` 或其他仍可信的等待则退回低频发现/停止）；之后恢复成功时按最新结果重新建立状态。**已弹出并正在展示的确认卡不会因降级或单次失败被清除**，仍只由明确空闲、会话移除等可信信号关闭。
+- 注销适配器或会话从 DSH 会话列表移除时，会清理该适配器/该会话的适配器状态、缓存 validator、已消化信号键并释放被它延迟的完成提醒；已排队的旧完成不会在会话重新出现后补弹。注销后以同一 id 重新注册视为新的集成生命周期：旧世代/旧 validator/旧已消化键不会继续压制提醒，同一个 `requestKey` 可以再次提醒。仅增加新适配器不会改动既有适配器状态。
 - 这些探测全部是本窗口内的只读 `GET`；不发送任何会改变插件、会话或待确认状态的请求。
 
 ## 设置
@@ -166,12 +168,12 @@ const unregister = window.dshTaskNotify.registerWaitingAdapter({
 node --check lib/client.js
 node --check lib/index.js
 
-# 引擎行为单测（50 个场景，无需网络/浏览器，使用假时钟）
+# 引擎行为单测（64 个场景，无需网络/浏览器，使用假时钟）
 node --test test/engine.test.cjs
 # 等价地也可直接 node test/engine.test.cjs
 ```
 
-- 自动化测试覆盖：v0.1.6 原有 26 个场景全部保留；v2 新增 24 个场景——三类卡 60 秒自动折叠（含 59,999/60,000 ms 边界）、折叠条内容/尺寸/CSS/无障碍/减少动效/窄屏、主操作与展开/关闭阻止冒泡并保持与完整卡同动作、手动折叠保持折叠、展开放弃旧计时并重置 60 秒、设置开关（默认开、持久化、关闭不折叠且自动折叠的卡恢复、手动折叠保留、重新开启重新计时）、关闭/已读/会话移除/引擎销毁清理计时器与系统通知、失焦→聚焦与 `visibilitychange` 自动收起（190 ms 淡出与减少动效直切、仅离开后返回才收起、失焦期间新卡一并收起、不标记已读/不改会话状态、`safeClose` 容错）、核心 `pendingInteraction` 最高优先级与通用文案、自定义非 AgentTeams 适配器注册/校验/非法描述符拒绝/分类/清卡、适配器 signal 缺失/超时/超大/畸形/unknown fail-open、ETag/304 省流与门控无条件读取、快速轮询/发现轮询/失败退避/合并 in-flight/隐藏暂停与可见补探/无活动不轮询、核心与适配器不重复弹、多会话隔离、同一请求键去重、新请求键再提醒、自动收起后同一信号不立即重弹而新计划可再提醒。
+- 自动化测试覆盖：v0.1.6 原有 26 个场景全部保留；v2 共 38 个新场景——24 个功能场景：三类卡 60 秒自动折叠（含 59,999/60,000 ms 边界）、折叠条内容/尺寸/CSS/无障碍/减少动效/窄屏、主操作与展开/关闭阻止冒泡并保持与完整卡同动作、手动折叠保持折叠、展开放弃旧计时并重置 60 秒、设置开关（默认开、持久化、关闭不折叠且自动折叠的卡恢复、手动折叠保留、重新开启重新计时）、关闭/已读/会话移除/引擎销毁清理计时器与系统通知、失焦→聚焦与 `visibilitychange` 自动收起（190 ms 淡出与减少动效直切、仅离开后返回才收起、失焦期间新卡一并收起、不标记已读/不改会话状态、`safeClose` 容错）、核心 `pendingInteraction` 最高优先级与通用文案、自定义非 AgentTeams 适配器注册/校验/非法描述符拒绝/分类/清卡、适配器 signal 缺失/超时/超大/畸形/unknown fail-open、ETag/304 省流与门控无条件读取、快速轮询/发现轮询/失败退避/合并 in-flight/隐藏暂停与可见补探/无活动不轮询、核心与适配器不重复弹、多会话隔离、同一请求键去重、新请求键再提醒、自动收起后同一信号不立即重弹而新计划可再提醒；以及 14 个复审修补回归场景：同页 iframe 失焦不算离开、`304` 重放与核心抢占/新回合/注销/会话移除后的世代失效、在途过期 `304` 被丢弃、注销仍 busy 的适配器后 fail-open 交付、会话移除清理状态与 validator 且空闲重现不轮询、移除时丢弃旧延迟异常、连续 3 次失败降级并交付延迟异常后转回发现轮询、unknown 不清展示中的确认卡、分块超大响应立即 cancel+abort 且从不调用 `text()/json()`、伪造小 `Content-Length` 仍按实际字节截断、8 种非法/超限 `Content-Length` 零读取拒绝并取消未读响应体+abort、跨分块 UTF-8 正确解码分类、停滞 reader 超时 cancel+abort 并按 `unknown` fail-open、注销适配器清理已消化键与 validator 且重新注册同一 id 后同一 `requestKey` 可再次提醒、常规状态发布会话列表刷新不缩短失败退避（验证 3 s 与 6 s 档）。
 - v0.1.6 在 DSH Desktop 0.3.0-rc.4 上做过真机实测（三类卡/系统通知/设置预览/品牌条）；**v0.2.0 的折叠条视觉与自动收起已在浏览器原型中验证，但在本阶段仅跑了上述引擎单测，尚未在真实 DSH 窗口做真机 E2E 验证**（另行由 E2E harness 覆盖）。
 
 ## 结构
@@ -194,7 +196,7 @@ node --test test/engine.test.cjs
 - 系统通知标题/标签按类型区分（运行结束、授权、异常、团队/适配器确认），点击通知会关闭对应卡片并打开该会话；同轮次重复提醒使用按轮次区分的通知标签，不会互相覆盖。自动收起时同步尽力关闭对应句柄。
 - 折叠状态机（每张卡）：`expanded(计时中) → 60s → auto-collapsed(无计时)`；完整卡手动折叠 → `manual-collapsed(无计时，不自动展开)`；折叠条点击/Enter/展开按钮 → `expanded` 并重新计时 60s；`leaving` 为收起过渡态，只由「离开后返回」或移除触发；移除/替换/销毁清掉 `collapseTimers`、`removeTimers` 并 `safeClose` 系统通知。开关关闭时 auto-collapsed 恢复为 expanded。
 - 离开检测：模块级只注册一组 `blur`/`focus`/`visibilitychange` 监听，`away` 标记「离开过」；仅当 `away && 重新聚焦/可见` 才执行收起；引擎销毁时移除监听并清空所有计时器与 map。多标签页/多窗口各自运行一份引擎：应用内提醒与系统通知不跨渲染器去重，适配器注册表也按窗口隔离。
-- 等待检测：核心通道 `pendingInteraction` 与适配器通道统一成 `WaitingSignal`；`agent-teams` 从旧的内联 `classifyAgentTeams` 迁为内置描述符，保留 `halted/paused` 抑制、`staged + awaiting_review` 确认、`pending/claimed/in_progress` 与 working 成员视为 busy、`summary=1`、会话过滤、`timeoutMs=2500`、128 KiB 上限与 schema 校验。适配器读取失败时 fail-open。
+- 等待检测：核心通道 `pendingInteraction` 与适配器通道统一成 `WaitingSignal`；`agent-teams` 从旧的内联 `classifyAgentTeams` 迁为内置描述符，保留 `halted/paused` 抑制、`staged + awaiting_review` 确认、`pending/claimed/in_progress` 与 working 成员视为 busy、`summary=1`、会话过滤、`timeoutMs=2500`、128 KiB 上限与 schema 校验。适配器响应按分块流式读取并在超限时立即取消/中止，`Content-Length` 严格校验，缺失或非法按 `unknown` fail-open；早期拒绝也会取消未读响应体并中止请求。适配器注销、会话移除会清理对应 adapter 信号、世代、validator 与已消化键（同一 id 重新注册是新生命周期）；常规状态/列表发布不会缩短正在进行的失败退避。连续 3 次失败会把该会话上陈旧的 busy/needs-user 降级为 unknown（fail-open）。
 
 ## 已知限制
 
@@ -207,6 +209,8 @@ node --test test/engine.test.cjs
 - Windows 系统通知的实际样式和行为由操作系统与通知设置决定，第三方插件无法自定义系统通知的 UI；定制样式只存在于应用内卡片。
 - **通用检测不是万能的**：核心通道只覆盖真正接入 `pendingInteraction`（工具授权、提问、方案评审及未来同协议扩展）的插件；只在私有路由里维护等待/处理中状态、又没有用 `window.dshTaskNotify.registerWaitingAdapter` 注册适配器的插件无法被自动识别（本插件不做路由/包扫描或文本猜测）。`classify`/`select`/`query` 回调由接入插件提供并在当前渲染窗口执行，本插件不校验其内部逻辑，只校验描述符与分类结果；分类器把异常响应错报成 `idle`/`busy` 会带来误报或漏报，因此应在分类器内自行做 schema 校验并返回 `unknown`。
 - 适配器契约有意限制为同源相对路径的只读 GET，不支持 POST、自定义 headers、body 或跨源地址；需要认证或改由 POST 查询的插件需自行提供同源只读 GET 端点，或改接核心协议。适配器注册是窗口内的显式调用，不是自动发现；调用时全局尚未暴露需接入方自行重试。
+- 流式读取依赖标准 Fetch `Response.body.getReader()`；若宿主/被 polyfill 的 `fetch` 不提供可读流，则该次读取按 `unknown` fail-open（不产生提醒，也不误抑制完成/异常）。非法（非纯十进制非负整数或超出安全上限）或超过 `maxBytes` 的 `Content-Length` 一律在读取响应体前拒绝，并取消尚未读取的响应体、中止请求；缺失 `Content-Length`（如 chunked）时只依赖实际已读字节数。如果某个代理/运行环境会发出不合法或与传输编码不一致的 `Content-Length`，需要先修正该响应。`maxBytes` 上限按字节计（不是字符数），超过上限的分块不会被解析，检查完上限后才会解码 JSON。
+- 连续 3 次探测失败后会把该适配器对该会话的旧 `busy`/`needs-user` 视为不可信并交付被延迟的完成/异常：如果此时第三方插件实际上仍在处理或等待、只是接口持续不可达超过约 6 秒，可能提前看到一次完成/异常提醒（服务恢复后重新抑制）；这是为保证不因适配器故障而吞掉提醒所选的 fail-open 取舍。已显示的确认卡不受影响。
 - 被自动收起的待确认信号键只保存在当前渲染进程内存中（不持久化到磁盘/不改 DSH 状态）：刷新/新窗口后同一等待可能再次提醒一次；同一信号在窗口内持续存在期间不会因自动收起后的轮询或门控重弹，但**新请求键**会重新提醒。收起后后端若清除并再次进入等待且 key 相同，需等信号先消失再出现才会再次提醒。
 - 回 DSH 自动收起要求「先失焦/隐藏再获得焦点/可见」；仅被其他窗口遮挡而没有失焦事件，或始终聚焦，不会收起。隐藏期间暂停的适配器轮询会在恢复可见/聚焦时立即补探，因此失焦期间后台完成的回合可能在下一次状态发布/补探后才被识别为完成。
 - 轮询只跟随 `running`、最近 60 s 内忙过/等过、或已有适配器 `busy`/`needs-user`/确认卡的根会话：如果第三方插件在一轮结束 **60 秒之后**才进入等待，且此前没有任何 running/核心 pending 变化，发现轮询窗口已关闭，可能不会自动弹卡（直到下一次状态变化、重建基线或用户手动预览）；这是为避免空转轮询而做的取舍，可通过该插件主动触发核心 pending 或缩短等待出现时间规避。
