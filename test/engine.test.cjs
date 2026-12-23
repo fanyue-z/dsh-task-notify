@@ -3449,6 +3449,345 @@ const TEAM_REVIEW_B = {
     } finally { h.close() }
   })
 
+  await astep('v2 observation generation (R7): an in-flight poll carrying an older idle 200 cannot overwrite a newer gate busy; a fresh busy keeps the completion queued and a later fresh idle delivers it once', async () => {
+    let server = 'idle'
+    let holdPoll = false
+    let heldPoll = null
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/race200/state') === 0) {
+        const inm = init.headers && init.headers['If-None-Match']
+        if (holdPoll && inm && heldPoll === null) {
+          return new Promise(function (resolve) {
+            // This response describes the backend as it was when the poll was
+            // issued (idle, tag race200-idle); it is released after the gate
+            // has already seen a newer busy.
+            heldPoll = function () { resolve(v2Res({ holder: 'idle' }, { etag: '"race200-idle"' })) }
+          })
+        }
+        if (server === 'busy') return v2Res({ holder: 'busy' }, { etag: '"race200-busy"' })
+        return v2Res({ holder: 'idle' }, { etag: '"race200-idle"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const raceCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/race200/state') === 0)
+      v2Register(h, {
+        id: 'race200', endpoint: '/plugins/race200/state',
+        classify(body) {
+          if (body && body.holder === 'busy') return { state: 'busy' }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(raceCalls().length, 1, 'first poll reads busy adapter unconditionally')
+      assert.equal(raceCalls()[0].init.headers, undefined)
+      assert.equal(h.ofType('done').length, 0)
+
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(raceCalls().length, 2)
+      assert.equal(raceCalls()[1].init.headers['If-None-Match'], '"race200-idle"', 'second poll sends the idle validator')
+
+      holdPoll = true
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(raceCalls().length, 3)
+      assert.equal(raceCalls()[2].init.headers['If-None-Match'], '"race200-idle"')
+      assert.equal(typeof heldPoll, 'function', 'third (conditional) poll is held in flight')
+
+      // The turn ends and the gate's fresh, unconditional read sees busy while
+      // the older poll is still in flight. busyDone must be queued, not announced.
+      server = 'busy'
+      runComplete(h, 'A')
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 0, 'busy gate defers the completion')
+      assert.equal(h.ofType('error').length, 0)
+      assert.equal(raceCalls().length, 4, 'gate issued one additional read besides the in-flight poll')
+
+      // Release the stale idle 200 response. Before R7 this stale idle answer
+      // overwrote busy and flushed busyDone immediately, producing a premature
+      // done reminder while the adapter was in fact still busy.
+      holdPoll = false
+      const release = heldPoll
+      heldPoll = null
+      release()
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 0, 'stale in-flight idle 200 must not release the deferred completion')
+      assert.equal(h.ofType('error').length, 0)
+
+      // The stale answer retired its validator, so the next poll is fresh and
+      // unconditional. The backend is still busy: busyDone stays queued.
+      const beforeFreshBusy = raceCalls().length
+      h.advance(1500)
+      await microtasks(160)
+      assert.equal(raceCalls().length, beforeFreshBusy + 1, 'next poll runs after the regular fast interval')
+      assert.equal(raceCalls()[raceCalls().length - 1].init.headers, undefined, 'stale poll did not leave its validator behind')
+      assert.equal(h.ofType('done').length, 0, 'a fresh busy observation still defers the completion')
+      assert.equal(h.ofType('error').length, 0)
+
+      // Only when the backend really becomes idle does the queued completion
+      // go out, exactly once.
+      server = 'idle'
+      h.advance(1500)
+      await microtasks(160)
+      const dones = h.ofType('done')
+      assert.equal(dones.length, 1, 'fresh idle after busy delivers the deferred completion once')
+      assert.equal(dones[0].sessionId, 'A')
+      assert.equal(dones[0].title, '会话甲')
+      assert.equal(h.ofType('error').length, 0)
+
+      h.advance(12000)
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 1, 'later idle polls never duplicate the completion')
+      assert.equal(h.ofType('error').length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2 observation generation (R7): an in-flight poll replaying an older idle 304 cannot overwrite a newer gate busy; its validator is retired and fresh busy then idle behaves correctly', async () => {
+    let server = 'idle'
+    let holdPoll = false
+    let heldPoll = null
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/race304/state') === 0) {
+        const inm = init.headers && init.headers['If-None-Match']
+        if (holdPoll && inm === '"race304-idle"' && heldPoll === null) {
+          return new Promise(function (resolve) {
+            // Old 304: the server answered "still idle" before the turn ended.
+            heldPoll = function () { resolve(v2NotModified('"race304-idle"')) }
+          })
+        }
+        if (server === 'busy') return v2Res({ holder: 'busy' }, { etag: '"race304-busy"' })
+        if (inm === '"race304-idle"') return v2NotModified('"race304-idle"')
+        return v2Res({ holder: 'idle' }, { etag: '"race304-idle"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const raceCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/race304/state') === 0)
+      v2Register(h, {
+        id: 'race304', endpoint: '/plugins/race304/state',
+        classify(body) {
+          if (body && body.holder === 'busy') return { state: 'busy' }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(raceCalls().length, 1, 'first poll loads the idle representation and its validator')
+      assert.equal(raceCalls()[0].init.headers, undefined)
+
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(raceCalls().length, 2, 'second poll starts')
+      assert.equal(raceCalls()[1].init.headers['If-None-Match'], '"race304-idle"')
+      assert.equal(h.ofType('confirm').length, 0)
+      assert.equal(h.ofType('done').length, 0)
+
+      holdPoll = true
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(raceCalls().length, 3, 'third poll is issued conditionally and held')
+      assert.equal(typeof heldPoll, 'function', 'conditional poll is in flight')
+
+      server = 'busy'
+      runComplete(h, 'A')
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 0, 'busy gate queues the completion')
+      assert.equal(h.ofType('error').length, 0)
+      assert.equal(raceCalls().length, 4, 'gate added its fresh unconditional read')
+
+      holdPoll = false
+      const release = heldPoll
+      heldPoll = null
+      release() // 304 replaying the cached idle signal from before the gate
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 0, 'stale idle 304 must not release the deferred completion')
+      assert.equal(h.ofType('error').length, 0)
+
+      const beforeFreshBusy = raceCalls().length
+      h.advance(1500)
+      await microtasks(160)
+      assert.equal(raceCalls().length, beforeFreshBusy + 1)
+      assert.equal(raceCalls()[raceCalls().length - 1].init.headers, undefined, 'stale 304 retired the cached validator')
+      assert.equal(h.ofType('done').length, 0, 'fresh busy keeps the completion deferred')
+      assert.equal(h.ofType('error').length, 0)
+
+      server = 'idle'
+      h.advance(1500)
+      await microtasks(160)
+      const dones = h.ofType('done')
+      assert.equal(dones.length, 1, 'fresh idle delivers the queued completion once')
+      assert.equal(dones[0].sessionId, 'A')
+      assert.equal(dones[0].title, '会话甲')
+      assert.equal(h.ofType('error').length, 0)
+
+      h.advance(12000)
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 1, 'no duplicate completion after later polls')
+      assert.equal(h.ofType('error').length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2 observation generation (R7): a gate read that captured old busy but returns after a newer poll idle must not roll back idle or leave the completion stuck', async () => {
+    let server = 'busy'
+    let holdGate = false
+    let heldGate = null
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/reverse/state') === 0) {
+        const inm = init.headers && init.headers['If-None-Match']
+        if (!inm && holdGate && heldGate === null) {
+          return new Promise(function (resolve) {
+            // Unconditional gate GET captured busy before the backend went idle.
+            heldGate = function () { resolve(v2Res({ holder: 'busy' }, { etag: '"reverse-busy"' })) }
+          })
+        }
+        if (server === 'busy') return v2Res({ holder: 'busy' }, { etag: '"reverse-busy"' })
+        return v2Res({ holder: 'idle' }, { etag: '"reverse-idle"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      v2Register(h, {
+        id: 'reverse', endpoint: '/plugins/reverse/state',
+        classify(body) {
+          if (body && body.holder === 'busy') return { state: 'busy' }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setStatus('A', { running: true })
+      h.advance(1500)
+      await microtasks(140)
+      assert.equal(h.ofType('done').length, 0)
+
+      // Turn ends while the adapter is busy. Hold the gate's unconditional GET
+      // (which captured busy) in flight.
+      holdGate = true
+      runComplete(h, 'A')
+      await microtasks(160)
+      assert.equal(typeof heldGate, 'function', 'gate read is held in flight')
+      assert.equal(h.ofType('done').length, 0, 'no decision before the gate answers')
+      assert.equal(h.ofType('error').length, 0)
+
+      // Backend goes idle while the gate is still pending. The scheduled poll
+      // observes the newer idle first.
+      server = 'idle'
+      h.advance(1500)
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 0, 'the pending gate is still undecided')
+      assert.equal(h.ofType('error').length, 0)
+
+      // Release the old busy gate answer. It must notice that the poll already
+      // observed idle and must not re-apply busy / queue busyDone.
+      holdGate = false
+      const release = heldGate
+      heldGate = null
+      release()
+      await microtasks(200)
+      const dones = h.ofType('done')
+      assert.equal(dones.length, 1, 'newer idle is trusted and the completion is announced once')
+      assert.equal(dones[0].sessionId, 'A')
+      assert.equal(dones[0].title, '会话甲')
+      assert.equal(h.ofType('error').length, 0)
+
+      // Subsequent idle polls must not re-announce or resurrect the deferred state.
+      h.advance(12000)
+      await microtasks(160)
+      assert.equal(h.ofType('done').length, 1, 'no duplicate completion after the stale gate answer')
+      assert.equal(h.ofType('error').length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2 observation generation (R7): a stale baseline busy answer cannot overwrite a newer idle observation or restart polling', async () => {
+    let server = 'busy'
+    let holdBaseline = true
+    let heldBaseline = null
+    const fetchMock = v2Fetch(function (url, init) {
+      if (url.indexOf('/plugins/baselinestale/state') === 0) {
+        const inm = init.headers && init.headers['If-None-Match']
+        if (holdBaseline && !inm && heldBaseline === null) {
+          return new Promise(function (resolve) {
+            // Baseline read captured busy while the engine was reconnecting.
+            heldBaseline = function () { resolve(v2Res({ holder: 'busy' }, { etag: '"baselinestale-busy"' })) }
+          })
+        }
+        if (server === 'busy') return v2Res({ holder: 'busy' }, { etag: '"baselinestale-busy"' })
+        return v2Res({ holder: 'idle' }, { etag: '"baselinestale-idle"' })
+      }
+      return v2Res({ teams: [] })
+    })
+    const h = createHarness({ fakeTimers: true, fetch: fetchMock })
+    try {
+      const adapterCalls = () => fetchMock.calls.filter((c) => c.url.indexOf('/plugins/baselinestale/state') === 0)
+      v2Register(h, {
+        id: 'baselinestale', endpoint: '/plugins/baselinestale/state',
+        // The baseline read is deliberately held across several poll ticks;
+        // keep it alive long enough to actually release a stale busy answer.
+        timeoutMs: 10000,
+        classify(body) {
+          if (body && body.holder === 'busy') return { state: 'busy' }
+          if (body && body.holder === 'idle') return { state: 'idle' }
+          return { state: 'unknown' }
+        },
+      })
+      h.addSession('A', { title: '会话甲' })
+      h.setReady(false)
+      h.setReady(true)
+      await microtasks(120)
+      assert.equal(adapterCalls().length, 1, 'baseline probe issued once')
+      assert.equal(typeof heldBaseline, 'function', 'baseline read is held in flight')
+
+      // While the baseline read is pending the backend is idle. A newer
+      // observation comes from the regular running-session poll.
+      server = 'idle'
+      h.setStatus('A', { running: true })
+      await microtasks(40)
+      h.advance(1500)
+      await microtasks(160)
+      assert.equal(adapterCalls().length, 2, 'running-session poll read the newer idle state')
+      assert.equal(adapterCalls()[1].init.headers, undefined)
+
+      // End running without a reading/completion frame. The latest adapter
+      // state is idle, so there is nothing left to watch.
+      h.setStatus('A', { running: false })
+      await microtasks(80)
+      assert.equal(h.ofType('done').length, 0)
+      assert.equal(h.ofType('error').length, 0)
+      // Let any already-scheduled poll (fast -> discovery transition) settle
+      // before releasing the baseline answer, so the only possible cause of a
+      // later request is the stale baseline busy itself.
+      h.advance(2000)
+      await microtasks(160)
+
+      // Release the baseline's stale busy answer. It must be ignored (the
+      // epoch moved when the poll applied idle) and must not mark the session
+      // busy/recent or restart fast polling.
+      holdBaseline = false
+      const release = heldBaseline
+      heldBaseline = null
+      release()
+      await microtasks(160)
+      const callsAfterRelease = adapterCalls().length
+      h.advance(5000)
+      await microtasks(160)
+      assert.equal(adapterCalls().length, callsAfterRelease, 'stale baseline busy did not restart polling')
+      assert.equal(h.ofType('confirm').length, 0)
+      assert.equal(h.ofType('done').length, 0)
+      assert.equal(h.ofType('error').length, 0)
+    } finally { h.close() }
+  })
+
   // <<< V2 TESTS END
   console.log(results.join('\n'))
   if (failedCount > 0) {

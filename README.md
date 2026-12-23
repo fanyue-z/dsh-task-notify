@@ -109,7 +109,7 @@ const unregister = window.dshTaskNotify.registerWaitingAdapter({
 
 **引擎的校验与省流**
 
-- 每个适配器+会话独立探测；只发 `GET`，首轮成功后缓存响应 `ETag`，后续轮询携带 `If-None-Match`，`304` 视为「状态未变」的成功结果：在同一「会话×适配器世代」且缓存信号有效时重放上一次已校验的 WaitingSignal，不重复解析/不重弹；回合结束或启动/重连的**门控读取不使用条件请求**，保证看到最新状态；核心待确认抢占、新回合、注销适配器或会话移除等使世代失效时会作废旧 validator 与缓存信号，下一次读取换取新 validator，旧的在途 `304` 不会把过期的确认卡带回来。
+- 每个适配器+会话独立探测；只发 `GET`，首轮成功后缓存响应 `ETag`，后续轮询携带 `If-None-Match`，`304` 视为「状态未变」的成功结果：在同一「会话×适配器世代」且缓存信号有效时重放上一次已校验的 WaitingSignal，不重复解析/不重弹；回合结束或启动/重连的**门控读取不使用条件请求**，保证看到最新状态；核心待确认抢占、新回合、注销适配器或会话移除等使世代失效时会作废旧 validator 与缓存信号，下一次读取换取新 validator。每次成功接受一个已知等待信号（`idle`/`busy`/`needs-user`，含 `304` 重放）都会推进该「适配器×会话」的单调观测世代；轮询、完成门控与启动/重连基线在发请求时记录世代，返回时若已不是最新观测就丢弃整份响应并使旧 validator 失效——在途的旧 `idle`（200 或重放 `304`）不能冲掉较新的 `busy`/确认，旧 `busy` 也不能把较新的 `idle` 回滚或让已交付的完成卡住。
 - 响应使用标准 Fetch `response.body.getReader()` **分块流式读取**并按字节累计，超过 `maxBytes` 立即 `reader.cancel()` 并中止请求（AbortController），不再读剩余分块、也不调用 `response.text()`/`response.json()`；通过上限后才做 UTF-8 解码与 JSON 解析。`Content-Length` 先做严格校验并作为额外早期拒绝条件，但绝不用它代替实际字节计数。只有不带可读 `body` 的旧式响应对象才走 `text()/json()` 兼容回退，回退结果同样先校验字节上限。所有读取路径共享 `timeoutMs`；超时会中止请求并取消正在等待的 reader，按 `unknown` 处理。对非 2xx、非法/超限 `Content-Length` 或不支持流式读取的非空响应体，在早期拒绝时同样取消尚未读取的响应体并中止请求，不读取任何分块。
 - 单适配器单会话同时只有一个 in-flight 请求（合并，不叠加）；响应统一做超时、`maxBytes`、严格 `Content-Length` 校验与状态白名单校验。`timeoutMs`、`maxBytes` 夹取上限见上表。
 - 这是**显式 opt-in** 的适配器机制：没有任意路由扫描、没有包/源码扫描、没有对回复文字做猜测。既未接入核心待处理交互协议、也没有注册适配器的插件，本插件**无法自动识别**它是否在等人或在处理中。适配器不读取或修改第三方插件状态，只做只读 GET。
@@ -168,13 +168,13 @@ const unregister = window.dshTaskNotify.registerWaitingAdapter({
 node --check lib/client.js
 node --check lib/index.js
 
-# 引擎行为单测（64 个场景，无需网络/浏览器，使用假时钟）
+# 引擎行为单测（68 个场景，无需网络/浏览器，使用假时钟）
 node --test test/engine.test.cjs
 # 等价地也可直接 node test/engine.test.cjs
 ```
 
-- 自动化测试覆盖：v0.1.6 原有 26 个场景全部保留；v2 共 38 个新场景——24 个功能场景：三类卡 60 秒自动折叠（含 59,999/60,000 ms 边界）、折叠条内容/尺寸/CSS/无障碍/减少动效/窄屏、主操作与展开/关闭阻止冒泡并保持与完整卡同动作、手动折叠保持折叠、展开放弃旧计时并重置 60 秒、设置开关（默认开、持久化、关闭不折叠且自动折叠的卡恢复、手动折叠保留、重新开启重新计时）、关闭/已读/会话移除/引擎销毁清理计时器与系统通知、失焦→聚焦与 `visibilitychange` 自动收起（190 ms 淡出与减少动效直切、仅离开后返回才收起、失焦期间新卡一并收起、不标记已读/不改会话状态、`safeClose` 容错）、核心 `pendingInteraction` 最高优先级与通用文案、自定义非 AgentTeams 适配器注册/校验/非法描述符拒绝/分类/清卡、适配器 signal 缺失/超时/超大/畸形/unknown fail-open、ETag/304 省流与门控无条件读取、快速轮询/发现轮询/失败退避/合并 in-flight/隐藏暂停与可见补探/无活动不轮询、核心与适配器不重复弹、多会话隔离、同一请求键去重、新请求键再提醒、自动收起后同一信号不立即重弹而新计划可再提醒；以及 14 个复审修补回归场景：同页 iframe 失焦不算离开、`304` 重放与核心抢占/新回合/注销/会话移除后的世代失效、在途过期 `304` 被丢弃、注销仍 busy 的适配器后 fail-open 交付、会话移除清理状态与 validator 且空闲重现不轮询、移除时丢弃旧延迟异常、连续 3 次失败降级并交付延迟异常后转回发现轮询、unknown 不清展示中的确认卡、分块超大响应立即 cancel+abort 且从不调用 `text()/json()`、伪造小 `Content-Length` 仍按实际字节截断、8 种非法/超限 `Content-Length` 零读取拒绝并取消未读响应体+abort、跨分块 UTF-8 正确解码分类、停滞 reader 超时 cancel+abort 并按 `unknown` fail-open、注销适配器清理已消化键与 validator 且重新注册同一 id 后同一 `requestKey` 可再次提醒、常规状态发布会话列表刷新不缩短失败退避（验证 3 s 与 6 s 档）。
-- v0.1.6 在 DSH Desktop 0.3.0-rc.4 上做过真机实测（三类卡/系统通知/设置预览/品牌条）；**v0.2.0 的折叠条视觉与自动收起已在浏览器原型中验证，但在本阶段仅跑了上述引擎单测，尚未在真实 DSH 窗口做真机 E2E 验证**（另行由 E2E harness 覆盖）。
+- 自动化测试覆盖：v0.1.6 原有 26 个场景全部保留；v2 新增 42 个场景（共 68 个）——24 个功能场景：三类卡 60 秒自动折叠（含 59,999/60,000 ms 边界）、折叠条内容/尺寸/CSS/无障碍/减少动效/窄屏、主操作与展开/关闭阻止冒泡并保持与完整卡同动作、手动折叠保持折叠、展开放弃旧计时并重置 60 秒、设置开关（默认开、持久化、关闭不折叠且自动折叠的卡恢复、手动折叠保留、重新开启重新计时）、关闭/已读/会话移除/引擎销毁清理计时器与系统通知、失焦→聚焦与 `visibilitychange` 自动收起（190 ms 淡出与减少动效直切、仅离开后返回才收起、失焦期间新卡一并收起、不标记已读/不改会话状态、`safeClose` 容错）、核心 `pendingInteraction` 最高优先级与通用文案、自定义非 AgentTeams 适配器注册/校验/非法描述符拒绝/分类/清卡、适配器 signal 缺失/超时/超大/畸形/unknown fail-open、ETag/304 省流与门控无条件读取、快速轮询/发现轮询/失败退避/合并 in-flight/隐藏暂停与可见补探/无活动不轮询、核心与适配器不重复弹、多会话隔离、同一请求键去重、新请求键再提醒、自动收起后同一信号不立即重弹而新计划可再提醒；以及 18 个复审修补回归场景：同页 iframe 失焦不算离开、`304` 重放与核心抢占/新回合/注销/会话移除后的世代失效、在途过期 `304` 被丢弃、注销仍 busy 的适配器后 fail-open 交付、会话移除清理状态与 validator 且空闲重现不轮询、移除时丢弃旧延迟异常、连续 3 次失败降级并交付延迟异常后转回发现轮询、unknown 不清展示中的确认卡、分块超大响应立即 cancel+abort 且从不调用 `text()/json()`、伪造小 `Content-Length` 仍按实际字节截断、8 种非法/超限 `Content-Length` 零读取拒绝并取消未读响应体+abort、跨分块 UTF-8 正确解码分类、停滞 reader 超时 cancel+abort 并按 `unknown` fail-open、注销适配器清理已消化键与 validator 且重新注册同一 id 后同一 `requestKey` 可再次提醒、常规状态发布会话列表刷新不缩短失败退避（验证 3 s 与 6 s 档）；以及 4 个“陈旧观测不覆盖新观测”回归场景：在途旧 `idle` 200 不释放较新 `busy` 门控的延迟完成且旧 validator 被作废、在途旧 `idle` 304 被丢弃且不重放旧确认、旧 `busy` 门控晚到不能回滚较新 `idle` 且完成只交付一次、启动/重连基线晚到的旧 `busy` 不能重启快速轮询或干扰较新 `idle`（4 个场景均已对照修复前代码确认会失败）。
+- v0.1.6 在 DSH Desktop 0.3.0-rc.4 上做过真机实测（三类卡/系统通知/设置预览/品牌条）；v0.2.0 的折叠条视觉与自动收起已在独立浏览器原型中验证。v0.2.0 的自动化证据分为两层：①上述引擎行为单测（本提交 68 场景全过、`node --check lib/client.js` 通过，包含 R7 的“陈旧观测不覆盖新观测”回归）；②独立 QA 在隔离 Edge/Chromium headless 契约宿主上对更早提交 `296cf26` 跑过的 E2E：20 用例中 16 PASS / 3 FAIL / 1 SKIP，断言 74/77 通过，v2 需求硬校验 3/3，`v2-fold-after-60s` 真 DOM/CSS 通过。该 E2E 的 3 个 FAIL 是 t4 基线仍按 v0.1.6 旧契约写死的预期过时（F1 `settings-preview` 仍期望 3 个开关；F2 `preferences-persistence` 精确匹配旧偏好对象；F3 `agentteams-watcher-terminals` 的终态清卡耗时约 1.4 s，低于旧 3 s 轮询下界，而 v2 fast 探测周期为 1.5 s，功能断言均通过）；1 个 SKIP 是 `focus-return-headed`（headless 无真实焦点事件，需 headed 或人工验证）。**该 E2E 与 `qa/v2-verification.md` 的原始结论只覆盖 `296cf26`；`76bf1a0`（R1–R5 修复）和本轮 R7 修复尚未重跑真机 E2E**，因此本提交不宣称真机 E2E 全绿；R7 并发修复目前证据为引擎回归（4 个新场景在修复前代码均失败、修复后全部通过），R1 iframe 失焦、R5 分块流式读取等变更的真实浏览器/DSH 复验仍待后续 QA。
 
 ## 结构
 
@@ -196,7 +196,7 @@ node --test test/engine.test.cjs
 - 系统通知标题/标签按类型区分（运行结束、授权、异常、团队/适配器确认），点击通知会关闭对应卡片并打开该会话；同轮次重复提醒使用按轮次区分的通知标签，不会互相覆盖。自动收起时同步尽力关闭对应句柄。
 - 折叠状态机（每张卡）：`expanded(计时中) → 60s → auto-collapsed(无计时)`；完整卡手动折叠 → `manual-collapsed(无计时，不自动展开)`；折叠条点击/Enter/展开按钮 → `expanded` 并重新计时 60s；`leaving` 为收起过渡态，只由「离开后返回」或移除触发；移除/替换/销毁清掉 `collapseTimers`、`removeTimers` 并 `safeClose` 系统通知。开关关闭时 auto-collapsed 恢复为 expanded。
 - 离开检测：模块级只注册一组 `blur`/`focus`/`visibilitychange` 监听，`away` 标记「离开过」；仅当 `away && 重新聚焦/可见` 才执行收起；引擎销毁时移除监听并清空所有计时器与 map。多标签页/多窗口各自运行一份引擎：应用内提醒与系统通知不跨渲染器去重，适配器注册表也按窗口隔离。
-- 等待检测：核心通道 `pendingInteraction` 与适配器通道统一成 `WaitingSignal`；`agent-teams` 从旧的内联 `classifyAgentTeams` 迁为内置描述符，保留 `halted/paused` 抑制、`staged + awaiting_review` 确认、`pending/claimed/in_progress` 与 working 成员视为 busy、`summary=1`、会话过滤、`timeoutMs=2500`、128 KiB 上限与 schema 校验。适配器响应按分块流式读取并在超限时立即取消/中止，`Content-Length` 严格校验，缺失或非法按 `unknown` fail-open；早期拒绝也会取消未读响应体并中止请求。适配器注销、会话移除会清理对应 adapter 信号、世代、validator 与已消化键（同一 id 重新注册是新生命周期）；常规状态/列表发布不会缩短正在进行的失败退避。连续 3 次失败会把该会话上陈旧的 busy/needs-user 降级为 unknown（fail-open）。
+- 等待检测：核心通道 `pendingInteraction` 与适配器通道统一成 `WaitingSignal`；`agent-teams` 从旧的内联 `classifyAgentTeams` 迁为内置描述符，保留 `halted/paused` 抑制、`staged + awaiting_review` 确认、`pending/claimed/in_progress` 与 working 成员视为 busy、`summary=1`、会话过滤、`timeoutMs=2500`、128 KiB 上限与 schema 校验。适配器响应按分块流式读取并在超限时立即取消/中止，`Content-Length` 严格校验，缺失或非法按 `unknown` fail-open；早期拒绝也会取消未读响应体并中止请求。适配器注销、会话移除会清理对应 adapter 信号、世代、validator 与已消化键（同一 id 重新注册是新生命周期）；常规状态/列表发布不会缩短正在进行的失败退避。连续 3 次失败会把该会话上陈旧的 busy/needs-user 降级为 unknown（fail-open）。每次接受一个已知等待信号都会推进该「适配器×会话」的观测世代；轮询、门控与基线在发请求时记录世代，返回时若已过期就丢弃整份响应并使旧 validator 失效，因此较慢的旧响应不能把较新的 busy 覆盖成 idle、把较新的 idle 覆盖回 busy，或让延迟的完成永远卡住。
 
 ## 已知限制
 
@@ -217,7 +217,7 @@ node --test test/engine.test.cjs
 - 适配器探测依赖宿主页面可直接 `fetch` 同源路由且插件路由不要求额外权限/令牌；若接口返回 401/403/404 或非预期 schema，按 `unknown` fail-open（不会误抑制或清卡，但该适配器也不会产生提醒）。
 - AgentTeams 适配器依赖 `@nanmicoder/dsh-agent-teams` 的状态接口和字段（`phase`、`planReviewState`、`members`、`tasks`、`runtimeControl`、`halted`）。若第三方插件升级后改变这些字段或路由，分类会落到 `unknown`/`idle`，提醒回退到普通行为，需要同步更新内置 `agent-teams` 描述符的 `classify`。
 - 折叠状态不持久化；窄屏下折叠条仍保留全部文字按钮，极窄视口（<330 px）仅隐藏次要展开箭头（整条仍可展开），如果宽度不足以放下全部内容，会话名以省略号截断（完整名称在悬停 title 中）。
-- v0.2.0 尚未在真实 DSH 桌面窗口与 `file://` 之外的打包环境中实测折叠条像素效果；现有证据为引擎单测 + 独立浏览器原型验证。
+- v0.2.0 尚未在真实 DSH 桌面窗口与 `file://` 之外的打包环境中实测折叠条像素效果；现有证据为引擎单测、独立浏览器原型验证，以及隔离 headless Edge 对 `296cf26` 的 E2E（16 PASS / 3 FAIL / 1 SKIP，FAIL 为旧预期过时，headed 焦点用例未跑）。`76bf1a0` 与本提交尚未重跑 E2E；真实 DSH 窗口、真实系统通知/提示音、headed 回焦动画仍待人工或后续真机验证，`qa/v2-verification.md` 已加注覆盖边界。
 
 ## 图标与许可
 
