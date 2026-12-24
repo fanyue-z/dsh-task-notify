@@ -1,6 +1,6 @@
 {
   "name": "dsh-notify-cards",
-  "version": "0.2.1",
+  "version": "0.2.3",
   "icon": "./icon.svg",
   "description": "Distinct reminder cards for DSH (任务提醒) — separate popups for ended turns, confirmations you need to handle, and failed runs, with optional Windows notifications and sound cues.",
   "license": "MIT",

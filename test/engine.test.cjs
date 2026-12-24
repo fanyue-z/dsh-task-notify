@@ -149,6 +149,19 @@ function createHarness(options = {}) {
     flush(listSubs)
   }
 
+  // DSH's main view retains one focused conversation (retainedBy.mainView).
+  // Switching it must only fold reminders since v0.2.3; it never removes them.
+  function showSession(id) {
+    for (const key of Object.keys(list.byId)) {
+      const row = list.byId[key]
+      if (!row || !row.retainedBy) continue
+      list.byId[key] = Object.assign({}, row, {
+        retainedBy: Object.assign({}, row.retainedBy, { mainView: key === id ? 1 : 0 }),
+      })
+    }
+    flush(listSubs)
+  }
+
   // Mirrors DSH's publishStatus: unread/failed are false for the focused main view.
   function setStatus(id, patch) {
     const cur = statusMap.get(id) || {
@@ -292,7 +305,7 @@ function createHarness(options = {}) {
   function now() { return fake ? clock.now : Date.now() }
 
   return {
-    addSession, removeSession, setStatus, setReading, setReady, toasts, ofType, notifications,
+    addSession, removeSession, showSession, setStatus, setReading, setReady, toasts, ofType, notifications,
     reading, close, slots, opened, statusSnapshot: () => statusMap,
     notificationClass: NotificationMock,
     window: windowMock, document: documentMock, localStorage: localStorageMock,
@@ -1646,7 +1659,7 @@ const TEAM_REVIEW_B = {
     v2Click(chip)
   }
 
-  await astep('v2 return: focus without leaving keeps every card; blur→focus fades all three types, closes OS toasts and never changes DSH state', async () => {
+  await astep('v2.2 return: focus without leaving keeps every card; blur→focus folds all three types into compact bars, closes OS toasts and never changes DSH state', async () => {
     const h = createHarness({ fakeTimers: true })
     h.addSession('A', { title: '会话甲' })
     h.addSession('B', { title: '会话乙' })
@@ -1672,37 +1685,41 @@ const TEAM_REVIEW_B = {
     assert.equal(h.toasts().length, 3, 'blur alone never dismisses')
     assert.ok(h.toasts().every((t) => !t.leaving))
     assert.ok(h.notifications.every((n) => n.closed === false))
-    // Coming back fades every local card (short 190ms animation by default).
+    // Coming back folds every local card to its compact bar. Opening DSH is a
+    // return, not a click into a conversation: nothing may be removed here.
     h.focusWindow()
-    assert.equal(h.toasts().length, 3, 'cards remain mounted while fading')
-    assert.ok(h.toasts().every((t) => t.leaving === true))
+    assert.equal(h.toasts().length, 3, 'cards remain mounted after return')
+    assert.ok(h.toasts().every((t) => t.collapsed === true && t.foldManual === false && t.leaving === false))
     for (const t of h.toasts()) {
       const root = v2Root(h, t)
-      assert.ok(v2HasClass(root, 'dtn-leaving'), 'leaving class on ' + t.type)
-      assert.ok(!v2HasClass(root, 'dtn-collapsed'))
+      assert.ok(v2HasClass(root, 'dtn-collapsed'), 'collapsed class on ' + t.type)
+      assert.ok(!v2HasClass(root, 'dtn-leaving'), 'never fading out on return')
     }
     const css = v2OverlayCss(h)
-    assert.ok(css.indexOf('.dtn-card.dtn-leaving{opacity:0;pointer-events:none;transition:opacity .19s ease !important;}') !== -1, 'fade CSS present')
     assert.ok(h.notifications.every((n) => n.closed === true), 'all matching system toasts closed best-effort')
-    assert.equal(h.pendingTimers(), 3, 'three 190ms removal timers and no collapse timers')
+    assert.equal(h.pendingTimers(), 0, 'fold clears all collapse/removal timers')
     h.advance(189)
-    assert.equal(h.toasts().length, 3, 'still fading before 190ms')
+    assert.equal(h.toasts().length, 3, 'cards stay after 189ms')
     h.advance(1)
-    assert.equal(h.toasts().length, 0, 'all reminders removed after 190ms')
+    h.advance(60000)
+    assert.equal(h.toasts().length, 3, 'all reminders remain as compact bars after 60s')
+    assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
     assert.equal(h.pendingTimers(), 0)
     assert.equal(JSON.stringify(h.reading.items), readBefore, 'read records untouched')
     assert.equal(JSON.stringify(Array.from(h.statusSnapshot().entries())), statusBefore, 'session status and pendingInteraction untouched')
     assert.deepEqual(h.opened, [], 'nothing opened, approved or answered')
-    // Returning again with nothing on screen is a harmless no-op.
+    // Returning again with every card already folded is a harmless no-op.
     h.blurWindow()
     h.focusWindow()
     h.advance(500)
-    assert.equal(h.toasts().length, 0)
+    assert.equal(h.toasts().length, 3)
+    assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
+    assert.ok(h.notifications.every((n) => n.closed === true))
     assert.equal(h.pendingTimers(), 0)
     h.close()
   })
 
-  await astep('v2 return: cards raised while DSH was in the background (blur+hidden) are dismissed together once visible again', async () => {
+  await astep('v2.2 return: cards raised while DSH was in the background (blur+hidden) are folded, never dismissed, even when DSH restores the reminded conversation', async () => {
     const h = createHarness({ fakeTimers: true })
     h.addSession('A', { title: '会话甲' })
     h.addSession('B', { title: '会话乙' })
@@ -1717,21 +1734,27 @@ const TEAM_REVIEW_B = {
     h.focusWindow()
     h.advance(500)
     assert.equal(h.toasts().length, 2, 'still hidden → not dismissed early')
-    assert.ok(h.toasts().every((t) => !t.leaving))
-    // Page becomes visible again → both the old and the newly raised card fade out.
+    assert.ok(h.toasts().every((t) => !t.leaving && !t.collapsed))
+    // DSH may restore showing B (the very conversation whose error card was
+    // raised while away). Opening DSH must still only fold, not dismiss B.
+    h.showSession('B')
+    // Page becomes visible again → both the old and the newly raised card fold.
     h.showPage()
     assert.equal(h.toasts().length, 2)
-    assert.ok(h.toasts().every((t) => t.leaving === true))
+    assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
     assert.equal(h.notifications.length, 2)
     assert.ok(h.notifications.every((n) => n.closed === true))
-    assert.equal(h.pendingTimers(), 2)
+    assert.equal(h.pendingTimers(), 0)
     h.advance(190)
-    assert.equal(h.toasts().length, 0)
+    assert.equal(h.toasts().length, 2, 'nothing removed on return')
+    h.advance(60000)
+    assert.equal(h.toasts().length, 2, 'nothing removed after 60s either')
+    assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
     assert.equal(h.pendingTimers(), 0)
     h.close()
   })
 
-  await astep('v2 return: visibilitychange hidden→visible alone dismisses; reduced motion removes preview and real cards immediately', async () => {
+  await astep('v2.2 return: visibilitychange hidden→visible alone folds preview and real cards synchronously even with reduced motion; nothing is removed', async () => {
     const h = createHarness({ fakeTimers: true, reducedMotion: true })
     h.addSession('A', { title: '会话甲' })
     runComplete(h, 'A')
@@ -1739,21 +1762,25 @@ const TEAM_REVIEW_B = {
     assert.equal(h.toasts().length, 2, 'real card plus preview card')
     assert.ok(h.notifications.length >= 2)
     h.hidePage()
-    assert.equal(h.toasts().length, 2, 'hiding alone never dismisses')
+    assert.equal(h.toasts().length, 2, 'hiding alone never folds or dismisses')
     h.showPage()
-    assert.equal(h.toasts().length, 0, 'reduced motion: gone right away on return')
-    assert.equal(h.pendingTimers(), 0, 'no removal timer when motion is reduced')
+    assert.equal(h.toasts().length, 2, 'return folds; cards remain')
+    assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
+    assert.equal(h.pendingTimers(), 0, 'no timer left after folding')
     assert.ok(h.notifications.every((n) => n.closed === true))
     assert.deepEqual(h.opened, [])
     assert.match(v2OverlayCss(h), /@media \(prefers-reduced-motion: reduce\)\{\s*\.dtn-card\{animation:none !important;transition:none !important;\}/, 'reduced-motion CSS disables transitions')
+    h.advance(60000)
+    assert.equal(h.toasts().length, 2, 'still two compact bars after 60s')
     h.close()
   })
 
-  await astep('v2.1 return: pointerdown or keydown in DSH outside the reminder layer dismisses all cards; clicks/keys inside the layer do not; DSH state stays untouched', async () => {
+  await astep('v2.2/v2.3 return: pointerdown/keydown outside the reminder layer folds cards; clicks/keys inside do not; switching conversations never removes a reminder; DSH state stays untouched', async () => {
     const h = createHarness({ fakeTimers: true })
     try {
       h.addSession('A', { title: '会话甲' })
       h.addSession('B', { title: '会话乙' })
+      h.showSession('A')
       runComplete(h, 'A')
       h.setStatus('B', { pendingInteraction: { kind: 'question', key: 'q-activity', questions: [{ question: '继续？' }] } })
       v2Chip(h, 'error')
@@ -1767,42 +1794,64 @@ const TEAM_REVIEW_B = {
       doc.dispatch('pointerdown', { type: 'pointerdown', target: inside })
       doc.dispatch('keydown', { type: 'keydown', target: inside })
       h.advance(500)
-      assert.equal(h.toasts().length, 3, 'inside-layer interaction never dismisses cards')
-      assert.ok(h.toasts().every((t) => !t.leaving))
-      // User is already in DSH and clicks into the conversation / composer.
+      assert.equal(h.toasts().length, 3, 'inside-layer interaction never folds or dismisses cards')
+      assert.ok(h.toasts().every((t) => !t.leaving && !t.collapsed))
+      // User is already in DSH and clicks the composer or types: this is using
+      // DSH, not reading a reminder, so every card folds into its compact bar.
       doc.dispatch('pointerdown', { type: 'pointerdown', target: outside })
-      assert.equal(h.toasts().length, 3, 'cards animate out first')
-      assert.ok(h.toasts().every((t) => t.leaving === true))
+      assert.equal(h.toasts().length, 3, 'cards remain mounted as compact bars')
+      assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
       assert.ok(h.notifications.every((n) => n.closed === true), 'all matching OS toasts closed')
-      assert.equal(h.pendingTimers(), 3, 'only the three fade timers remain')
+      assert.equal(h.pendingTimers(), 0, 'folding clears collapse/removal timers')
       h.advance(189)
-      assert.equal(h.toasts().length, 3, 'still fading before 190ms')
+      assert.equal(h.toasts().length, 3, 'cards stay after 189ms')
       h.advance(1)
-      assert.equal(h.toasts().length, 0)
+      h.advance(60000)
+      assert.equal(h.toasts().length, 3, 'cards stay as compact bars after 60s')
+      assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
       assert.equal(h.pendingTimers(), 0)
       assert.equal(JSON.stringify(h.reading.items), readBefore, 'read records untouched')
       assert.equal(JSON.stringify(Array.from(h.statusSnapshot().entries())), statusBefore, 'session status and pendingInteraction untouched')
       assert.deepEqual(h.opened, [], 'nothing opened, approved or answered')
-      // The dismissed pending confirmation is digested: a status republish of
-      // the same request must not immediately re-open it.
+      // Status republished while the same interaction is still unanswered must
+      // not duplicate, expand or remove the folded pending card.
       h.setStatus('B', { running: false })
       h.advance(5000)
-      assert.equal(h.toasts().length, 0)
-      // A pointerdown that happens before a preview is created (clicking the
-      // settings preview button) must not swallow the new preview card.
-      doc.dispatch('pointerdown', { type: 'pointerdown', target: outside })
+      assert.equal(h.toasts().length, 3)
+      assert.equal(h.ofType('confirm').length, 1)
+      assert.equal(h.ofType('confirm')[0].collapsed, true)
+      // v0.2.3: switching conversations never removes any reminder, even the
+      // conversation being entered. Cards stay folded and DSH state untouched.
+      h.showSession('B')
+      assert.equal(h.ofType('confirm').length, 1, 'card for B stays after entering B')
+      assert.equal(h.toasts().length, 3, 'every card stays after switching to B')
+      assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
+      h.advance(5000)
+      assert.equal(h.toasts().length, 3, 'switching does not remove or duplicate any card')
+      // Entering the ended conversation keeps its done card too.
+      h.showSession('A')
+      assert.equal(h.ofType('done').length, 1, 'done card for A stays after entering A')
+      assert.equal(h.toasts().length, 3, 'all three cards still mounted')
+      assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
+      // A preview created after the user activity is still interactive; using
+      // DSH again folds it rather than disposing of it.
       v2Chip(h, 'done')
-      assert.equal(h.toasts().length, 1)
-      assert.equal(h.toasts()[0].leaving, false)
-      // Starting to type in DSH also dismisses the active reminder.
+      assert.equal(h.toasts().length, 4)
+      const demoDone = h.toasts().find((t) => t.demo && t.type === 'done')
+      assert.ok(demoDone)
+      assert.equal(demoDone.collapsed, false)
+      doc.dispatch('keydown', { type: 'keydown', target: inside })
+      assert.equal(demoDone.collapsed, false, 'keys inside the layer stay with the card')
       doc.dispatch('keydown', { type: 'keydown', target: { tagName: 'TEXTAREA', closest: () => null } })
-      assert.equal(h.toasts()[0].leaving, true)
+      assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
       h.advance(190)
-      assert.equal(h.toasts().length, 0)
+      h.advance(60000)
+      assert.equal(h.toasts().length, 4, 'typing folds, never removes')
+      assert.ok(h.notifications.every((n) => n.closed === true))
     } finally { h.close() }
   })
 
-  await astep('v2.1 return: typing in DSH with reduced motion removes cards synchronously without timers', async () => {
+  await astep('v2.2 return: typing in DSH with reduced motion folds cards synchronously without timers', async () => {
     const h = createHarness({ fakeTimers: true, reducedMotion: true })
     try {
       h.addSession('A', { title: '会话甲' })
@@ -1810,15 +1859,20 @@ const TEAM_REVIEW_B = {
       v2Chip(h, 'confirm')
       assert.equal(h.toasts().length, 2)
       h.listenerCounts().doc.dispatch('keydown', { type: 'keydown', target: { closest: () => null } })
-      assert.equal(h.toasts().length, 0, 'reduced motion removes cards right away')
-      assert.equal(h.pendingTimers(), 0, 'no fade timer when motion is reduced')
+      assert.equal(h.toasts().length, 2, 'reduced motion folds cards; cards remain')
+      assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
+      assert.equal(h.pendingTimers(), 0, 'no timer left after folding')
       assert.ok(h.notifications.every((n) => n.closed === true))
+      h.advance(60000)
+      assert.equal(h.toasts().length, 2, 'still compact after 60s')
     } finally { h.close() }
   })
 
-  await astep('v2 return: an auto-dismissed core pending is remembered; new key notifies again, manual preview still works', async () => {
+  await astep('v2.2/v2.3 return: a folded core pending stays compact and is not re-announced; switching conversations never removes it; a new key notifies again; manual preview still works', async () => {
     const h = createHarness({ fakeTimers: true })
     h.addSession('A', { title: '会话甲' })
+    h.addSession('B', { title: '会话乙' })
+    h.showSession('A')
     const q1 = { kind: 'question', key: 'q-return-1', questions: [{ question: '继续吗？' }] }
     h.setStatus('A', { pendingInteraction: q1 })
     assert.equal(h.toasts().length, 1)
@@ -1827,21 +1881,47 @@ const TEAM_REVIEW_B = {
     h.blurWindow()
     h.focusWindow()
     h.advance(190)
-    assert.equal(h.toasts().length, 0)
-    // Status republished while the same interaction is still unanswered: no immediate re-pop.
+    assert.equal(h.toasts().length, 1, 'card remains as a compact bar')
+    assert.equal(h.ofType('confirm')[0].collapsed, true)
+    assert.equal(h.ofType('confirm')[0].leaving, false)
+    assert.equal(h.ofType('confirm')[0].requestKey, 'q-return-1')
+    // Status republished while the same interaction is still unanswered: no
+    // duplicate, no expansion, no removal.
     h.setStatus('A', { running: false })
     h.setStatus('A', { pendingInteraction: Object.assign({}, q1) })
     h.advance(5000)
-    assert.equal(h.toasts().length, 0, 'same pending key is not re-announced after auto-dismiss')
+    assert.equal(h.toasts().length, 1, 'same pending key is not re-announced')
+    assert.equal(h.ofType('confirm')[0].collapsed, true)
+    assert.equal(h.ofType('confirm')[0].requestKey, 'q-return-1')
     h.setStatus('A', { running: true })
     h.setStatus('A', { running: false })
-    assert.equal(h.toasts().length, 0, 'running toggles do not resurrect the digested pending')
-    // Manual preview remains available after an auto-dismiss.
+    assert.equal(h.toasts().length, 1, 'running toggles neither duplicate nor remove the compact pending')
+    assert.equal(h.ofType('confirm')[0].collapsed, true)
+    // Manual preview remains available; closing the preview leaves the real card.
     v2Chip(h, 'confirm')
-    assert.equal(h.toasts().length, 1)
-    assert.equal(h.ofType('confirm')[0].demo, true)
-    v2Click(v2First(v2Root(h, h.toasts()[0]), (n) => v2HasClass(n, 'dtn-close')))
-    assert.equal(h.toasts().length, 0, 'preview can be closed normally')
+    assert.equal(h.toasts().length, 2)
+    const demoConfirm = h.ofType('confirm').find((t) => t.demo === true)
+    assert.ok(demoConfirm)
+    v2Click(v2First(v2Root(h, demoConfirm), (n) => v2HasClass(n, 'dtn-close')))
+    assert.equal(h.toasts().length, 1, 'preview can be closed normally')
+    assert.equal(h.ofType('confirm')[0].requestKey, 'q-return-1')
+    // Switching away to B does not touch A's folded pending.
+    h.showSession('B')
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.ofType('confirm')[0].sessionId, 'A')
+    assert.equal(h.ofType('confirm')[0].collapsed, true)
+    // v0.2.3: switching back into A never removes its reminder; the pending
+    // interaction in DSH is untouched, still waiting for the user.
+    const readingBefore = JSON.stringify(h.reading.items)
+    h.showSession('A')
+    assert.equal(h.toasts().length, 1, 'entering the pending conversation keeps its card')
+    assert.equal(h.ofType('confirm').length, 1)
+    assert.equal(h.ofType('confirm')[0].collapsed, true)
+    assert.equal(h.ofType('confirm')[0].leaving, false)
+    assert.equal(h.statusSnapshot().get('A').pendingInteraction.key, 'q-return-1', 'DSH pendingInteraction untouched')
+    assert.equal(JSON.stringify(h.reading.items), readingBefore, 'DSH read state untouched')
+    h.advance(5000)
+    assert.equal(h.toasts().length, 1, 'same pending key is not duplicated or removed by a republish')
     // A brand-new pending key is a new signal and notifies.
     h.setStatus('A', { pendingInteraction: { kind: 'approval', key: 'q-return-2', toolName: 'bash', reason: '执行命令' } })
     assert.equal(h.ofType('confirm').length, 1)
@@ -1898,7 +1978,7 @@ const TEAM_REVIEW_B = {
     const fetchMock = v2Fetch(() => v2Res({ teams: [] }))
     const h = createHarness({ fakeTimers: true, fetch: fetchMock })
     const api = h.window.dshTaskNotify
-    assert.equal(api.version, '0.2.1')
+    assert.equal(api.version, '0.2.3')
     const base = { endpoint: '/plugins/x/state', classify: () => ({ state: 'idle' }) }
     const reg = (over) => api.registerWaitingAdapter(Object.assign({}, base, over))
     assert.throws(() => api.registerWaitingAdapter(), /descriptor must be an object/)
@@ -2587,7 +2667,7 @@ const TEAM_REVIEW_B = {
     h.close()
   })
 
-  await astep('v2 return + polling: auto-dismissed team confirmation records its signalKey; the next poll does not re-pop it, a new plan does', async () => {
+  await astep('v2.2 return + polling: a team confirmation folds on return and stays compact; the next poll does not duplicate it, a new plan still notifies', async () => {
     let teams = TEAM_REVIEW.teams
     const fetchMock = v2Fetch(function (url) {
       if (url.indexOf('/plugins/dsh-agent-teams/state') === 0) return v2Res({ teams })
@@ -2604,22 +2684,28 @@ const TEAM_REVIEW_B = {
     assert.equal(fetchMock.calls[0].url, '/plugins/dsh-agent-teams/state?session=A&summary=1')
     const callsAfterGate = fetchMock.calls.length
 
-    // Leave DSH and come back: the team confirmation is auto-dismissed.
+    // Leave DSH and come back: the team confirmation folds to its compact bar
+    // and stays on screen; the next immediate catch-up probe must not duplicate it.
     h.blurWindow()
     h.focusWindow()
-    assert.equal(h.ofType('confirm')[0].leaving, true, 'auto-dismissal starts on return')
+    assert.equal(h.ofType('confirm')[0].collapsed, true, 'return folds the team confirmation')
+    assert.equal(h.ofType('confirm')[0].leaving, false, 'return never dismisses the team confirmation')
     h.advance(190)
     await microtasks(120)
-    assert.equal(h.toasts().length, 0, 'auto-dismissed team confirmation is removed')
+    assert.equal(h.toasts().length, 1, 'folded team confirmation remains')
     assert.ok(fetchMock.calls.length > callsAfterGate, 'returning triggers an immediate catch-up probe')
-    assert.equal(h.ofType('confirm').length, 0, 'the already digested team signal does not pop again on the catch-up probe')
+    assert.equal(h.ofType('confirm').length, 1, 'the already announced team signal does not duplicate on the catch-up probe')
+    assert.equal(h.ofType('confirm')[0].requestKey, 'team-1|awaiting_review')
+    assert.equal(h.ofType('confirm')[0].collapsed, true)
     assert.equal(h.ofType('done').length, 0)
 
     const callsAfterReturn = fetchMock.calls.length
     h.advance(1500)
     await microtasks(120)
     assert.ok(fetchMock.calls.length > callsAfterReturn, 'polling keeps following the session at the fast cadence')
-    assert.equal(h.ofType('confirm').length, 0, 'same signalKey stays suppressed on later polls')
+    assert.equal(h.ofType('confirm').length, 1, 'same signalKey stays folded, not re-announced or removed, on later polls')
+    assert.equal(h.ofType('confirm')[0].requestKey, 'team-1|awaiting_review')
+    assert.equal(h.ofType('confirm')[0].collapsed, true)
 
     // A brand new plan (new signalKey) is allowed to notify again.
     teams = TEAM_REVIEW_B.teams
@@ -2630,6 +2716,7 @@ const TEAM_REVIEW_B = {
     assert.equal(again[0].source, 'team')
     assert.equal(again[0].requestKey, 'team-2|awaiting_review')
     assert.equal(again[0].title, '团队会话')
+    assert.equal(again[0].collapsed, false, 'a new plan gets a fresh expanded card')
     h.close()
   })
 
@@ -2744,7 +2831,7 @@ const TEAM_REVIEW_B = {
     }
   }
 
-  await astep('v2 return: a blur that only moves focus into a same-page iframe is not leaving; a real blur→focus still dismisses', async () => {
+  await astep('v2.2 return: a blur that only moves focus into a same-page iframe is not leaving; a real blur→focus folds cards into compact bars without removing them', async () => {
     const h = createHarness({ fakeTimers: true })
     try {
       h.addSession('A', { title: '会话甲' })
@@ -2764,30 +2851,39 @@ const TEAM_REVIEW_B = {
       assert.equal(h.toasts()[0].leaving, false)
       assert.equal(h.notifications[0].closed, false, 'iframe round-trip does not close the OS toast')
 
-      // Only an iframe active element is ignored while the document is focused.
+      // Only an iframe active element is ignored while the document is focused:
+      // a non-iframe blur counts as leaving, so coming back folds the card.
       h.document.activeElement = { tagName: 'DIV' }
       win.dispatch('blur', { type: 'blur' })
       h.focusWindow()
-      assert.equal(h.toasts()[0].leaving, true, 'a non-iframe blur counts as leaving')
-      h.advance(190)
-      assert.equal(h.toasts().length, 0)
+      assert.equal(h.toasts()[0].collapsed, true, 'a non-iframe blur counts as leaving and folds on return')
+      assert.equal(h.toasts()[0].leaving, false, 'the folded card is not dismissed')
       assert.equal(h.notifications[0].closed, true)
+      h.advance(190)
+      h.advance(60000)
+      assert.equal(h.toasts().length, 1, 'folded reminder survives after return')
 
       // Real blur (document.hasFocus() === false), even if activeElement still says IFRAME.
       h.document.activeElement = { tagName: 'IFRAME' }
       runComplete(h, 'A')
-      const card = h.toasts()[0]
-      assert.ok(card, 'second completion raised a card')
+      assert.equal(h.toasts().length, 2, 'second completion raised another card')
+      const card = h.toasts()[1]
+      assert.ok(card)
+      assert.equal(card.collapsed, false)
       const notif = h.notifications[h.notifications.length - 1]
       h.blurWindow()
       h.advance(500)
-      assert.equal(h.toasts().length, 1, 'card stays while the user is away')
+      assert.equal(h.toasts().length, 2, 'cards stay while the user is away')
+      assert.equal(card.collapsed, false)
       assert.equal(card.leaving, false)
       h.focusWindow()
-      assert.equal(h.toasts()[0].leaving, true, 'a real blur→focus auto-dismisses')
+      assert.equal(card.collapsed, true, 'a real blur→focus folds the card')
+      assert.equal(card.leaving, false, 'a real blur→focus does not dismiss the card')
       assert.equal(notif.closed, true, 'the OS toast is closed on return')
       h.advance(190)
-      assert.equal(h.toasts().length, 0)
+      h.advance(60000)
+      assert.equal(h.toasts().length, 2, 'both reminders remain as compact bars')
+      assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
     } finally { h.close() }
   })
 
@@ -3398,7 +3494,7 @@ const TEAM_REVIEW_B = {
     } finally { h.close() }
   })
 
-  await astep('v2 adapter lifecycle: unregistering clears digested state so re-registering the same adapter id notifies the same requestKey again', async () => {
+  await astep('v2.2/v2.3 adapter lifecycle: a folded adapter confirmation stays across conversation switches; after explicit 已读, unregistering clears digested state so re-registering the same id notifies the same requestKey again', async () => {
     const fetchMock = v2Fetch(function (url, init) {
       if (url.indexOf('/plugins/rebind/state') === 0) {
         if (init.headers && init.headers['If-None-Match'] === '"r-1"') return v2NotModified('"r-1"')
@@ -3419,6 +3515,8 @@ const TEAM_REVIEW_B = {
       }
       let unregister = v2Register(h, descriptor)
       h.addSession('A', { title: '会话甲' })
+      h.addSession('B', { title: '会话乙' })
+      h.showSession('A')
       h.setStatus('A', { running: true })
       h.advance(1500)
       await microtasks(140)
@@ -3426,20 +3524,36 @@ const TEAM_REVIEW_B = {
       assert.equal(h.ofType('confirm').length, 1)
       assert.equal(h.ofType('confirm')[0].requestKey, 'R-1')
 
-      // Return to DSH auto-dismisses the card and digests the signal key.
+      // Return to DSH folds the confirmation into its compact bar. It is not
+      // dismissed and the signal stays announced.
       h.blurWindow()
       h.focusWindow()
       h.advance(250)
       await microtasks(30)
-      assert.equal(h.ofType('confirm').length, 0, 'the confirmation faded out on return')
+      assert.equal(h.ofType('confirm').length, 1, 'the confirmation remains folded on return')
+      assert.equal(h.ofType('confirm')[0].collapsed, true)
+      assert.equal(h.ofType('confirm')[0].leaving, false)
 
       // While the adapter stays registered its poller replays 304 for the same
-      // generation; the digested key suppresses any immediate re-pop.
+      // generation; the replayed signal must keep the same single compact card.
       h.advance(1500)
       await microtasks(140)
       assert.ok(calls().length >= 2, 'the still-waiting adapter was polled again')
       assert.equal(calls()[1].init.headers['If-None-Match'], '"r-1"', 'validator was cached for this generation')
-      assert.equal(h.ofType('confirm').length, 0, 'an auto-dismissed key is not re-announced while registered')
+      assert.equal(h.ofType('confirm').length, 1, 'same key is neither duplicated nor removed while registered')
+      assert.equal(h.ofType('confirm')[0].collapsed, true)
+
+      // v0.2.3: switching into A does not remove its reminder; only an
+      // explicit card action does. Its pending state stays.
+      h.showSession('B')
+      assert.equal(h.ofType('confirm').length, 1, 'switching to B leaves A\'s folded reminder alone')
+      h.showSession('A')
+      assert.equal(h.ofType('confirm').length, 1, 'switching into A keeps its folded reminder')
+      assert.equal(h.ofType('confirm')[0].collapsed, true)
+      const adapterRead = v2First(v2Root(h, h.ofType('confirm')[0]), (n) => v2HasClass(n, 'dtn-read'))
+      assert.ok(adapterRead, 'folded adapter confirmation has a 已读 button')
+      v2Click(adapterRead)
+      assert.equal(h.ofType('confirm').length, 0, 'explicit 已读 removes the reminder')
 
       unregister()
       await microtasks(30)
@@ -3854,6 +3968,53 @@ const TEAM_REVIEW_B = {
       assert.equal(h.ofType('confirm').length, 0)
       assert.equal(h.ofType('done').length, 0)
       assert.equal(h.ofType('error').length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2.2/v2.3 return: a pointerdown arriving before focus after DSH restored another view folds the card; later status republishes and conversation switches never remove it', async () => {
+    const h = createHarness({ fakeTimers: true })
+    try {
+      h.addSession('A', { title: '会话甲' })
+      h.addSession('B', { title: '会话乙' })
+      h.showSession('B')
+      runComplete(h, 'A')
+      assert.equal(h.ofType('done').length, 1)
+      h.blurWindow()
+      // While DSH is unfocused (still visible), the host restores A as its
+      // mainView. That is not the user switching conversations.
+      h.showSession('A')
+      h.advance(500)
+      assert.equal(h.toasts().length, 1, 'host restoring A while away keeps the card')
+      assert.equal(h.toasts()[0].collapsed, false, 'nothing folds until the user returns')
+      // A click inside the background window may arrive before its focus event.
+      const outside = { closest: () => null }
+      h.listenerCounts().doc.dispatch('pointerdown', { type: 'pointerdown', target: outside })
+      assert.equal(h.toasts().length, 1, 'pointerdown folds; it does not remove')
+      assert.ok(h.toasts().every((t) => t.collapsed === true && t.leaving === false))
+      assert.equal(h.pendingTimers(), 0)
+      h.focusWindow()
+      assert.equal(h.ofType('done').length, 1, 'focus itself keeps the folded card')
+      // Any status/reading republish after the return must compare against A,
+      // not against the B that was active before leaving DSH.
+      h.setStatus('A', { running: false })
+      h.advance(500)
+      assert.equal(h.toasts().length, 1, 'post-focus republish must not dismiss the restored conversation card')
+      assert.equal(h.toasts()[0].collapsed, true)
+      assert.equal(h.ofType('done').length, 1)
+      // v0.2.3: switching away and back into A also never removes its card.
+      h.showSession('B')
+      assert.equal(h.toasts().length, 1, 'switching away keeps A folded card')
+      h.showSession('A')
+      assert.equal(h.toasts().length, 1, 'a focused switch into A keeps its card')
+      assert.equal(h.toasts()[0].collapsed, true)
+      assert.equal(h.toasts()[0].leaving, false)
+      h.advance(5000)
+      assert.equal(h.toasts().length, 1, 'repeated publishes and switches keep the reminder')
+      // Only an explicit card action removes it.
+      const doneRead = v2First(v2Root(h, h.toasts()[0]), (n) => v2HasClass(n, 'dtn-read'))
+      assert.ok(doneRead)
+      v2Click(doneRead)
+      assert.equal(h.toasts().length, 0, 'explicit 已读 removes the reminder')
     } finally { h.close() }
   })
 
