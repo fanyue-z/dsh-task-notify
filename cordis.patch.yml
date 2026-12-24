@@ -1,3 +1,3 @@
 - insert:
-    - id: dsh-task-notify
-      name: dsh-task-notify
+    - id: dsh-notify-cards
+      name: dsh-notify-cards

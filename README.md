@@ -1,4 +1,4 @@
-# dsh-task-notify · 任务提醒
+# dsh-notify-cards · 任务提醒
 
 DeepSeek Harness（DSH）小插件：当对话任务结束、需要你确认、或运行出错时，用**三种一眼能区分的提醒卡**提示你；可选 Windows 系统通知和三种不同提示音。
 
@@ -154,13 +154,13 @@ const unregister = window.dshTaskNotify.registerWaitingAdapter({
 - **60 秒后自动折叠提醒卡**：默认开。关闭后：正在计时的卡取消折叠计时并保持展开；**已被自动折叠的卡恢复为完整卡**；之后出现的卡也不再自动折叠。手动折叠始终可用，手动折叠的卡保持折叠，不因开关关闭而展开。重新打开后，当前展开的卡获得新的 60 秒计时。
 - **预览三类提醒**：点「结束 / 待确认 / 异常」可分别预览样式、提示音，开启系统通知时还会发一条示例 Windows 通知。预览卡与真实提醒一样 60 秒折叠，但不会被计入待确认去重信号。
 
-偏好保存在 `localStorage` 的 `dsh-task-notify.prefs.v1`；系统通知权限由 DSH/Electron 的 `Notification` 管理，不会绕过系统设置。
+偏好保存在 `localStorage` 的 `dsh-notify-cards.prefs.v1`；系统通知权限由 DSH/Electron 的 `Notification` 管理，不会绕过系统设置。
 
 ## 安装与更新
 
-> v0.2.0 已并入 `main`（提交 `8f82392`）并安装到本机 DSH profile。修改插件后在 DSH 窗口按 `Ctrl+R` 重载即可生效。
-
-安装到 profile 时，在 DSH 的插件管理里安装本地包并启用；修改 `lib/client.js` 后在 DSH 窗口按 `Ctrl+R` 重载即可生效；卸载即在插件管理中移除 `dsh-task-notify` 并重载。
+- **npm（推荐）**：在 DSH 的插件管理里搜索或按包名安装 `dsh-notify-cards` 并启用。
+- **本地开发**：在 DSH 的插件管理里安装本地包并启用；修改 `lib/client.js` 后在 DSH 窗口按 `Ctrl+R` 重载即可生效。
+- **卸载**：在插件管理中移除 `dsh-notify-cards` 并重载。
 
 ## 验证
 

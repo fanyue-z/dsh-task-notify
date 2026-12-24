@@ -246,7 +246,7 @@ function createHarness(options = {}) {
   if (fake) sandbox.Date = { now: () => clock.now }
   else if (typeof options.now === 'function') sandbox.Date = { now: options.now }
   vm.createContext(sandbox)
-  vm.runInContext(SOURCE, sandbox, { filename: 'dsh-task-notify/lib/client.js' })
+  vm.runInContext(SOURCE, sandbox, { filename: 'dsh-notify-cards/lib/client.js' })
   const factory = windowMock.def.factory
   const plugin = factory((name) => {
     if (name === 'react') return ReactMock
@@ -1445,7 +1445,7 @@ const TEAM_REVIEW_B = {
     sw = v2Switch(h, label)
     assert.equal(sw.props['aria-checked'], 'false')
     assert.ok(!v2HasClass(sw, 'dtn-switch-on'))
-    assert.equal(JSON.parse(h.localStorage.store['dsh-task-notify.prefs.v1']).autoCollapse, false, 'preference persisted')
+    assert.equal(JSON.parse(h.localStorage.store['dsh-notify-cards.prefs.v1']).autoCollapse, false, 'preference persisted')
     assert.equal(h.ofType('done')[0].collapsed, false, 'already-expanded card stays expanded')
     assert.equal(h.pendingTimers(), 0, 'disabling cancels outstanding collapse timers')
     h.advance(180000)
@@ -1471,7 +1471,7 @@ const TEAM_REVIEW_B = {
     v2Click(sw)
     sw = v2Switch(h, label)
     assert.equal(sw.props['aria-checked'], 'true')
-    assert.equal(JSON.parse(h.localStorage.store['dsh-task-notify.prefs.v1']).autoCollapse, true)
+    assert.equal(JSON.parse(h.localStorage.store['dsh-notify-cards.prefs.v1']).autoCollapse, true)
     h.advance(59999)
     assert.equal(h.ofType('done')[0].collapsed, false, 're-enabling restarts the countdown, not an immediate fold')
     assert.equal(h.ofType('error')[0].collapsed, false)
@@ -1483,7 +1483,7 @@ const TEAM_REVIEW_B = {
     // a stored "off" preference survives a fresh engine start
     const h2 = createHarness({
       fakeTimers: true,
-      storage: { 'dsh-task-notify.prefs.v1': JSON.stringify({ enabled: true, system: true, sound: true, autoCollapse: false }) },
+      storage: { 'dsh-notify-cards.prefs.v1': JSON.stringify({ enabled: true, system: true, sound: true, autoCollapse: false }) },
     })
     const sw2 = v2Switch(h2, label)
     assert.equal(sw2.props['aria-checked'], 'false', 'stored disabled preference is restored')
@@ -1898,7 +1898,7 @@ const TEAM_REVIEW_B = {
     const fetchMock = v2Fetch(() => v2Res({ teams: [] }))
     const h = createHarness({ fakeTimers: true, fetch: fetchMock })
     const api = h.window.dshTaskNotify
-    assert.equal(api.version, '0.2.0')
+    assert.equal(api.version, '0.2.1')
     const base = { endpoint: '/plugins/x/state', classify: () => ({ state: 'idle' }) }
     const reg = (over) => api.registerWaitingAdapter(Object.assign({}, base, over))
     assert.throws(() => api.registerWaitingAdapter(), /descriptor must be an object/)
