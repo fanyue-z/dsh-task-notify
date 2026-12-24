@@ -1597,6 +1597,8 @@ const TEAM_REVIEW_B = {
     assert.equal(h.listenerCounts().win.listenerCount('blur'), 0)
     assert.equal(h.listenerCounts().win.listenerCount('focus'), 0)
     assert.equal(h.listenerCounts().doc.listenerCount('visibilitychange'), 0)
+    assert.equal(h.listenerCounts().doc.listenerCount('pointerdown'), 0)
+    assert.equal(h.listenerCounts().doc.listenerCount('keydown'), 0)
   })
 
   // ============================================ v2 auto-dismiss on return to DSH
@@ -1745,6 +1747,73 @@ const TEAM_REVIEW_B = {
     assert.deepEqual(h.opened, [])
     assert.match(v2OverlayCss(h), /@media \(prefers-reduced-motion: reduce\)\{\s*\.dtn-card\{animation:none !important;transition:none !important;\}/, 'reduced-motion CSS disables transitions')
     h.close()
+  })
+
+  await astep('v2.1 return: pointerdown or keydown in DSH outside the reminder layer dismisses all cards; clicks/keys inside the layer do not; DSH state stays untouched', async () => {
+    const h = createHarness({ fakeTimers: true })
+    try {
+      h.addSession('A', { title: '会话甲' })
+      h.addSession('B', { title: '会话乙' })
+      runComplete(h, 'A')
+      h.setStatus('B', { pendingInteraction: { kind: 'question', key: 'q-activity', questions: [{ question: '继续？' }] } })
+      v2Chip(h, 'error')
+      assert.equal(h.toasts().length, 3, 'real done + real confirm + preview error')
+      const readBefore = JSON.stringify(h.reading.items)
+      const statusBefore = JSON.stringify(Array.from(h.statusSnapshot().entries()))
+      const doc = h.listenerCounts().doc
+      const inside = { closest: (sel) => sel === '.dtn-layer' ? {} : null }
+      const outside = { closest: () => null }
+      // Interaction with the reminder layer itself belongs to the card action.
+      doc.dispatch('pointerdown', { type: 'pointerdown', target: inside })
+      doc.dispatch('keydown', { type: 'keydown', target: inside })
+      h.advance(500)
+      assert.equal(h.toasts().length, 3, 'inside-layer interaction never dismisses cards')
+      assert.ok(h.toasts().every((t) => !t.leaving))
+      // User is already in DSH and clicks into the conversation / composer.
+      doc.dispatch('pointerdown', { type: 'pointerdown', target: outside })
+      assert.equal(h.toasts().length, 3, 'cards animate out first')
+      assert.ok(h.toasts().every((t) => t.leaving === true))
+      assert.ok(h.notifications.every((n) => n.closed === true), 'all matching OS toasts closed')
+      assert.equal(h.pendingTimers(), 3, 'only the three fade timers remain')
+      h.advance(189)
+      assert.equal(h.toasts().length, 3, 'still fading before 190ms')
+      h.advance(1)
+      assert.equal(h.toasts().length, 0)
+      assert.equal(h.pendingTimers(), 0)
+      assert.equal(JSON.stringify(h.reading.items), readBefore, 'read records untouched')
+      assert.equal(JSON.stringify(Array.from(h.statusSnapshot().entries())), statusBefore, 'session status and pendingInteraction untouched')
+      assert.deepEqual(h.opened, [], 'nothing opened, approved or answered')
+      // The dismissed pending confirmation is digested: a status republish of
+      // the same request must not immediately re-open it.
+      h.setStatus('B', { running: false })
+      h.advance(5000)
+      assert.equal(h.toasts().length, 0)
+      // A pointerdown that happens before a preview is created (clicking the
+      // settings preview button) must not swallow the new preview card.
+      doc.dispatch('pointerdown', { type: 'pointerdown', target: outside })
+      v2Chip(h, 'done')
+      assert.equal(h.toasts().length, 1)
+      assert.equal(h.toasts()[0].leaving, false)
+      // Starting to type in DSH also dismisses the active reminder.
+      doc.dispatch('keydown', { type: 'keydown', target: { tagName: 'TEXTAREA', closest: () => null } })
+      assert.equal(h.toasts()[0].leaving, true)
+      h.advance(190)
+      assert.equal(h.toasts().length, 0)
+    } finally { h.close() }
+  })
+
+  await astep('v2.1 return: typing in DSH with reduced motion removes cards synchronously without timers', async () => {
+    const h = createHarness({ fakeTimers: true, reducedMotion: true })
+    try {
+      h.addSession('A', { title: '会话甲' })
+      runComplete(h, 'A')
+      v2Chip(h, 'confirm')
+      assert.equal(h.toasts().length, 2)
+      h.listenerCounts().doc.dispatch('keydown', { type: 'keydown', target: { closest: () => null } })
+      assert.equal(h.toasts().length, 0, 'reduced motion removes cards right away')
+      assert.equal(h.pendingTimers(), 0, 'no fade timer when motion is reduced')
+      assert.ok(h.notifications.every((n) => n.closed === true))
+    } finally { h.close() }
   })
 
   await astep('v2 return: an auto-dismissed core pending is remembered; new key notifies again, manual preview still works', async () => {
