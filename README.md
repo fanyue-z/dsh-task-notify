@@ -45,6 +45,7 @@ DeepSeek Harness（DSH）社区插件：对话运行结束、需要你确认或�
 - 点击真实提醒（正文或主操作）时，辅助进程在卡片窗口仍然存活、仍登记于布局时先请求把 DSH 置于前台，之后才关闭该卡并重排；演示卡只关闭自己的提醒，不唤醒或聚焦 DSH。置前后约 1 秒内会分 5 次复核（间隔 120/160/200/240/300 ms）；每次发现前台不是该 DSH 窗口且窗口仍在，就再置前一次，用于抵消关闭辅助卡后前台被下方窗口（Edge、阿里邮箱等）延迟夺回的竞态。每次再置前写入 `guard` 日志，复核结束写入 `guard-done`（含 `reasserts` 次数）。
 - 置前目标不再取操作系统给出的单一“主窗口”句柄：辅助进程枚举 DSH 进程的可见、无 owner、有非空标题且非工具窗口的顶层窗，只有恰好一个候选时才恢复/置前它。没有候选、存在多个候选或多个提醒 owner 时，辅助进程不猜测窗口。
 - 卡片事件带有生成它的 renderer owner；Host 与 renderer 会核对 owner、运行代次与事件序号，只有对应窗口能消费该动作，并按事件携带的 `sessionId` 打开会话。同时打开浏览器 Web GUI 不会让浏览器消费原生桌面卡动作，也不会把其他 DSH 窗口的会话当成目标。
+- DSH 从后台恢复前台/可见时，renderer 立即拉取一次 `/actions`，并在 400ms 后补拉一次，避免 Chromium 对后台 300ms 轮询的节流造成“DSH 已置前但会话未自动切换”。此修复需重启 DSH 加载；只改 `lib/client.js`，不改卡片外观/文案/按钮，也不修改 Host 的 remove/tombstone 规则。
 - 导航修复不改变卡片尺寸、布局、按钮、文案、语言或 locale。离线契约与残余的真机验证项见 [docs/navigation.md](docs/navigation.md)。
 
 ## 已读判定
@@ -108,7 +109,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File helper/build.ps1
 npm pack --dry-run --json --ignore-scripts
 ```
 
-- `test/engine.test.cjs`（52 个场景，无浏览器依赖，使用假时钟与模拟 Host）：启动 reset/prefs、三类卡、聚焦抑制与最小化可见、DSH 已读同步收回、点击后不重弹、预览不跳转、核心待确认与 AgentTeams 待审、隐藏时轮询、Host 离线恢复、禁用清卡、去重与后续新轮次、延迟基线响应不复活已移除会话，以及 AgentTeams 大快照/超限/非法响应/真实超时/持续 5xx 保守等待、真正空闲后恰好一张 done/error、未安装 404 保持普通提醒、嵌套成员与同名不同 id 的回归。
+- `test/engine.test.cjs`（53 个场景，无浏览器依赖，使用假时钟与模拟 Host）：启动 reset/prefs、三类卡、聚焦抑制与最小化可见、DSH 已读同步收回、点击后不重弹、预览不跳转、核心待确认与 AgentTeams 待审、隐藏时轮询、Host 离线恢复、禁用清卡、去重与后续新轮次、延迟基线响应不复活已移除会话、焦点恢复后立即消费已排队点击动作（不等待被节流的 300ms 轮询），以及 AgentTeams 大快照/超限/非法响应/真实超时/持续 5xx 保守等待、真正空闲后恰好一张 done/error、未安装 404 保持普通提醒、嵌套成员与同名不同 id 的回归。
 - `test/host.test.cjs`（11 个场景，真实 Host 路由与假辅助进程）：首卡只写一次、启动失败退避与恢复、真实客户端重试不打穿 Host 退避、多窗口 owner 隔离与点击/关闭/折叠路由、异步派生的失败/拒绝与退出时不留下新的 helper、stdout 分帧与异常输入、重复 show、过期 run/generation 与 owner 不匹配的事件不会复活或误路由。
 - `test/model.test.cjs`（4 个固定种子随机模型，虚拟时钟）：512 个会话/主窗/失焦/已读/操作轨迹（11361 步）验证状态机不变量；96 个待确认/焦点往返/新 key/取消场景（1700 步）；64 个公开自定义 waiting adapter 的等待/忙碌/空闲/焦点/操作/移除场景（1376 步）；64 个 AgentTeams 混合模型场景（512 步、76 次成员回合完成），随机交错运行/空闲快照、成员完成与失败、HTTP 503/恢复、焦点往返，验证成员永不单独出卡、运行中主会话不弹、最终只一张正确的 done/error 且不重复。
 - `test/native-contract.test.cjs`（2 项测试，不显示窗口、不注入鼠标/键盘）：源码契约确认置前不再取 `MainWindowHandle`，而是按进程枚举并筛选顶层窗口；隔离探针加载新构建的 EXE，核对 1080p/768p 布局、各关闭路径资源释放、事件 owner、置前候选筛选与单一候选规则（含可见候选、隐藏到托盘时的 `Chrome_WidgetWin_1` 回退、有 owner、空/空白标题、工具窗口及零/多候选），并核对演示卡不触发置前、单张非演示卡且只有 1 个 owner 时只请求一次置前，以及直接调用 `Primary` 时目标卡仍在 `cards`/`order`、`cleaned = false`、窗口 Content 仍在的置前/清理顺序。这里的 R2 观察是探针通过反射直接调用 `Primary` 所得，不经过真实点击入口 `CardWindow.OnCardClicked`；探针不弹卡、不点击、不执行 Win32 置前，`FocusHook` 中看到 `Leaving = false`、计时器启用只是绕过点击入口后的直接调用观察值，不能当作真实点击证据。真实点击入口的状态与探针边界见 [docs/navigation.md](docs/navigation.md)。探针共 176 条 PASS。

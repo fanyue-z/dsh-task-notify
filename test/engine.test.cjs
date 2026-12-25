@@ -436,11 +436,14 @@ function createHarness(options = {}) {
     setReading(id, { readTurn: item.completedTurn, manualUnread: false })
     await settle()
   }
-  async function pushAction(action) {
+  async function queueAction(action) {
     // The real helper emits the event and removes its own card in the same
     // click handler; mirror that before the renderer polls /actions.
     hostCards.delete(String(action.id))
     actions.push(action)
+  }
+  async function pushAction(action) {
+    await queueAction(action)
     await tick(300)
   }
   async function close() {
@@ -471,7 +474,7 @@ function createHarness(options = {}) {
       for (const resolve of pending) resolve()
       return pending.length
     },
-    startTurn, completeTurn, markRead, pushAction,
+    startTurn, completeTurn, markRead, queueAction, pushAction,
     window: windowMock, document: documentMock, localStorage: localStorageMock, plugin,
     targetWindow, blurWindow, hidePage, showPage,
     dispatchDocument(type, evt) { docEvents.dispatch(type, evt || { type }) },
@@ -1888,6 +1891,33 @@ async function main() {
       assert.deepEqual(h.cardsOf('T').map((c) => c.type), ['done'], 'the first valid idle snapshot delivers exactly one card')
       for (let i = 0; i < 5; i++) await h.tick(2000)
       assert.equal(h.cardsOf('T').length, 1, 'recovery after unknown responses stays single-shot')
+    } finally { await h.close() }
+  })
+
+  await test('53 focus return drains a queued native open immediately instead of waiting for a throttled poll', async (make) => {
+    const h = make()
+    try {
+      await h.settle()
+      h.addSession('FOCUS')
+      await h.settle()
+      await h.startTurn('FOCUS')
+      await h.completeTurn('FOCUS')
+      const card = h.cardsOf('FOCUS')[0]
+      assert.ok(card)
+      const show = h.commandsOf('show').filter((c) => c.card && c.card.id === card.id).pop()
+      assert.ok(show)
+      h.blurWindow()
+      await h.queueAction({
+        type: 'open', id: card.id, sessionId: 'FOCUS', demo: false,
+        owner: show.owner, runId: show.runId, generation: show.generation, seq: 1,
+      })
+      assert.deepEqual(h.opened, [], 'no action was polled before DSH returned to the foreground')
+      // No timer advance: returning to the foreground itself must kick /actions.
+      h.targetWindow()
+      await h.settle()
+      assert.deepEqual(h.opened, ['FOCUS'], 'focus-triggered poll opens the exact clicked session immediately')
+      await h.tick(300)
+      assert.deepEqual(h.opened, ['FOCUS'], 'the regular poll never replays the consumed action')
     } finally { await h.close() }
   })
 
