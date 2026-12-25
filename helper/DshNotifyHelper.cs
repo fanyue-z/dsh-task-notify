@@ -24,6 +24,7 @@ namespace DshNotifyCards
     {
         [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hWnd);
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
@@ -172,42 +173,70 @@ namespace DshNotifyCards
                     LogFocus("no-candidate owners=" + knownOwners + " visible=" + candidates.Count + " hidden=" + hidden.Count);
                     return;
                 }
+                IntPtr previousForeground = GetForegroundWindow();
                 bool wasVisible = IsWindowVisible(found);
-                ShowWindow(found, IsIconic(found) ? 9 : 5);
-                BringWindowToTop(found);
-                bool foreground = SetForegroundWindow(found);
-                if (!foreground || GetForegroundWindow() != found)
-                {
-                    // A background/restored Electron window can be refused by
-                    // the foreground lock. Share the input queue briefly with
-                    // the current foreground thread, then retry while attached.
-                    uint foregroundPid;
-                    IntPtr foregroundWindow = GetForegroundWindow();
-                    uint foregroundThread = foregroundWindow == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foregroundWindow, out foregroundPid);
-                    uint targetPid;
-                    uint targetThread = GetWindowThreadProcessId(found, out targetPid);
-                    uint currentThread = GetCurrentThreadId();
-                    bool attachedForeground = false;
-                    bool attachedTarget = false;
-                    try
-                    {
-                        if (foregroundThread != 0 && foregroundThread != currentThread)
-                            attachedForeground = AttachThreadInput(currentThread, foregroundThread, true);
-                        if (targetThread != 0 && targetThread != currentThread && targetThread != foregroundThread)
-                            attachedTarget = AttachThreadInput(currentThread, targetThread, true);
-                        BringWindowToTop(found);
-                        SetForegroundWindow(found);
-                    }
-                    finally
-                    {
-                        if (attachedTarget) AttachThreadInput(currentThread, targetThread, false);
-                        if (attachedForeground) AttachThreadInput(currentThread, foregroundThread, false);
-                    }
-                }
+                ForceForeground(found);
                 LogFocus("owners=" + knownOwners + " visible=" + candidates.Count + " hidden=" + hidden.Count
                     + " restored=" + (wasVisible ? "visible" : "hidden") + " foreground=" + (GetForegroundWindow() == found));
+                if (previousForeground != found) GuardFocus(found, knownOwners);
             }
             catch { }
+        }
+
+        static void ForceForeground(IntPtr found)
+        {
+            ShowWindow(found, IsIconic(found) ? 9 : 5);
+            BringWindowToTop(found);
+            bool foreground = SetForegroundWindow(found);
+            if (!foreground || GetForegroundWindow() != found)
+            {
+                // A background/restored Electron window can be refused by
+                // the foreground lock. Share the input queue briefly with
+                // the current foreground thread, then retry while attached.
+                uint foregroundPid;
+                IntPtr foregroundWindow = GetForegroundWindow();
+                uint foregroundThread = foregroundWindow == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foregroundWindow, out foregroundPid);
+                uint targetPid;
+                uint targetThread = GetWindowThreadProcessId(found, out targetPid);
+                uint currentThread = GetCurrentThreadId();
+                bool attachedForeground = false;
+                bool attachedTarget = false;
+                try
+                {
+                    if (foregroundThread != 0 && foregroundThread != currentThread)
+                        attachedForeground = AttachThreadInput(currentThread, foregroundThread, true);
+                    if (targetThread != 0 && targetThread != currentThread && targetThread != foregroundThread)
+                        attachedTarget = AttachThreadInput(currentThread, targetThread, true);
+                    BringWindowToTop(found);
+                    SetForegroundWindow(found);
+                }
+                finally
+                {
+                    if (attachedTarget) AttachThreadInput(currentThread, targetThread, false);
+                    if (attachedForeground) AttachThreadInput(currentThread, foregroundThread, false);
+                }
+            }
+        }
+
+        static void GuardFocus(IntPtr found, int knownOwners)
+        {
+            if (found == IntPtr.Zero) return;
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                try
+                {
+                    // Closing the helper window immediately after focusing DSH
+                    // can let the window underneath (often Edge) reclaim the
+                    // foreground. Re-check once after the close has settled.
+                    Thread.Sleep(160);
+                    if (!IsWindow(found)) return;
+                    if (GetForegroundWindow() == found) return;
+                    ForceForeground(found);
+                    LogFocus("guard owners=" + knownOwners + " check=1"
+                        + " foreground=" + (GetForegroundWindow() == found));
+                }
+                catch { }
+            });
         }
     }
 
