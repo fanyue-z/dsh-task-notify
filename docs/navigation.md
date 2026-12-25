@@ -19,11 +19,11 @@
 - 可见候选：`IsWindowVisible` 必须为真；`GetWindow(hwnd, GW_OWNER)` 必须为零（无 owner）；`WS_EX_TOOLWINDOW` 必须未设置；`GetWindowTextLength/GetWindowText` 读取的标题去空白后必须非空。
 - 隐藏回退：当且仅当没有任何可见候选时，允许一个隐藏、无 owner、非工具窗、标题非空且类名为 `Chrome_WidgetWin_1` 的 DSH 主窗。`IsHiddenRestoreCandidate` 与 `SelectFocusWindow` 为纯判定：可见候选优先且必须唯一；多个可见候选或多个隐藏候选都返回零句柄，不按顺序、Z 序或“当前前台”猜测；隐藏主窗仅在可见候选为零时作为唯一回退。
 - `FocusDsh`（`:131-184`）保留 `knownOwners > 1` 提前返回与测试专用 `FocusHook`；真实路径对唯一目标执行 `ShowWindow(SW_RESTORE/SW_SHOW)` → `BringWindowToTop` → `SetForegroundWindow`，并检查 `GetForegroundWindow()` 是否为该目标；若仍被前台锁拒绝，则通过 `AttachThreadInput` 与当前前台线程/目标线程临时共享输入队列后重试并解绑。最小化主窗与隐藏到托盘的主窗均可恢复；零/多候选直接返回。每次调用都会向 `%TEMP%\dsh-notify-focus.log` 追加一行诊断（owner 数、可见/隐藏候选数、恢复来源、最终前台是否成功），不含窗口标题或会话内容。
-- 置前后防回弹（`:186-240`）：`ForceForeground` 封装恢复/置前与前台锁回退；初次置前时若原本前台不是目标窗口，`GuardFocus` 会在 160 ms 后复核一次。发现 `IsWindow(found)` 仍为真且当前前台不是目标时，再调用一次 `ForceForeground` 并把 `guard owners=… check=1 foreground=…` 写入焦点日志。该复核只运行一次，不轮询，也不会在 160 ms 之后持续抢焦点；它针对的是真实点击链路中关闭辅助卡后前台短暂回落到下方窗口（例如 Edge）的竞态。
+- 置前后防回弹（`:186-249`）：`ForceForeground` 封装恢复/置前与前台锁回退；初次置前时若原本前台不是目标窗口，`GuardFocus` 会在约 1 秒内分 5 次复核（间隔 120/160/200/240/300 ms）。每次发现 `IsWindow(found)` 仍为真且当前前台不是目标时，再调用一次 `ForceForeground`，把 `guard owners=… check=N foreground=…` 写入焦点日志；复核结束再写 `guard-done owners=… reasserts=… foreground=…`。复核仅在点击后的短暂窗口内运行，不轮询，也不长期持续抢焦点；它针对的是 14:55 复现时关闭辅助卡后前台延迟切到下方窗口（阿里邮箱）的竞态。
 
 ### R2：在卡片仍登记、仍存活时发出置前请求
 
-真实点击入口 `CardWindow.OnCardClicked`（`helper/DshNotifyHelper.cs:403-412`）先设置 `e.Handled`；若尚未 `Leaving`，则置 `Leaving = true`、停止 `timer`，然后同步调用 `Controller.Primary(this)`。`Primary`（`:1088-1116`）的顺序为：
+真实点击入口 `CardWindow.OnCardClicked`（`helper/DshNotifyHelper.cs:412-421`）先设置 `e.Handled`；若尚未 `Leaving`，则置 `Leaving = true`、停止 `timer`，然后同步调用 `Controller.Primary(this)`。`Primary`（`:1097-1125`）的顺序为：
 
 1. `Emit("primary", id, cw.Spec)`：先发出带类型、id、owner、sessionId 的事件；renderer 的打开动作是本次点击的唯一导航路径。
 2. 对非演示卡，用当前仍在 `cards` 中的卡计算不同 owner：以被点卡的 owner 起始，跳过被点卡自身（否则单卡会把自己误计成两个 owner），并入其他仍在册卡的不同 owner；然后调用 `Native.FocusDsh(owners.Count)`。
@@ -51,6 +51,7 @@ node --test test/native-contract.test.cjs
 - 旧实现反证：在修改 helper 前，以当时的隔离探针加载上一版 EXE。其后只修订了探针的注释、字段名与断言显示名，并把原来合并在一个布尔值里的 `cleaned`/`Leaving` 读取拆成两个字段，再以同一个 `&&` 条件断言；检查数量、触发条件和通过条件未变。native-contract 当时以退出码 1 失败：候选策略方法不存在，且直接调用 `Primary` 到达 `FocusHook` 时被点卡已经移除/清理（多 owner 与单卡路径的登记/顺序检查失败）；原有布局、清理、事件等检查继续通过。随后才修改源码并用 `helper/build.ps1` 构建。
 - 2026-12-25 托盘/隐藏主窗修复后的产物：`lib/desktop/DshNotifyHelper.exe`，SHA256 `17AAD1B0AF9BF49ACA62658F3E19DA8C6265396DA2960ECFC5ED2BEA9D1407C3`；源码 `helper/DshNotifyHelper.cs` SHA256 `9AE8DF3A4165419E18F36ED42A1D27F0D41ECC8667BF8CF5B2A5215AEB890D7E`。构建使用仓库脚本和系统 `csc.exe`；仅有既存的 `FocusHook` 仅经反射赋值、`pendingPulse` 未读取两条编译警告。
 - 2026-12-25 14:17 防回弹复核后的产物：`lib/desktop/DshNotifyHelper.exe`，SHA256 `4ED878D3485CF23A87414D9CA66E182CAC99C3AD5719A62DE70F890AEC3775E4`；源码 `helper/DshNotifyHelper.cs` SHA256 `91BACB11C5B260D9791D6A8433C61550ACCD135E83A8EAFE449F1337A5132447`。重新运行 `node --test test/engine.test.cjs test/host.test.cjs test/model.test.cjs test/package.test.cjs test/native-contract.test.cjs`，20 项全部通过；复测时旧 helper PID 16780 已停止，未显示或点击真实提醒卡。
+- 2026-12-25 14:57 多轮防回弹复核后的产物：`lib/desktop/DshNotifyHelper.exe`，SHA256 `FC8240B0710A756A5D15616630B6C75BDC1ABCA6CAF426CCAB5E8AB50612B7C0`；源码 `helper/DshNotifyHelper.cs` SHA256 `1263BDB015B92EC22C83F5DEBB9E469136C5ABB2DCFBCD93E4D963B3C059B9CC`。全量 20 项测试再次通过（20/20，engine 52/52，native 契约 176 PASS）。构建前确认 helper PID 31012 没有可见提醒卡窗口后停止；未弹卡、未注入鼠标键盘。
 
 ### 本轮未作为通过证据的验证
 
@@ -61,5 +62,5 @@ node --test test/native-contract.test.cjs
 ## 已知限制
 
 - 多个可见 DSH 主窗口或多个提醒 owner 时，helper 故意不置前；能否成功聚焦取决于事件所属 renderer 的 `window.focus()`。这是安全的不猜测降级，不保证跨窗口的 OS 级置前。
-- 现已检查 `SetForegroundWindow` 返回值与最终实际前台窗口，并在被前台锁拒绝时使用 `AttachThreadInput` 回退一次；另外在置前后 160 ms 复核一次，若前台回弹到非目标窗口且目标仍存在，则再置前一次。该 160 ms 窗口是有意限制的单次防回弹；它不用于掩盖持续失败，若多次点击仍回弹，应依据 `%TEMP%\dsh-notify-focus.log` 中的 `guard` 行与前台监控继续定位。用户界面仍没有可见提示，helper 的其他异常仍由既有 `catch` 吞掉。
+- 现已检查 `SetForegroundWindow` 返回值与最终实际前台窗口，并在被前台锁拒绝时使用 `AttachThreadInput` 回退一次；另外在置前后约 1 秒内分 5 次复核，若前台回弹到非目标窗口且目标仍存在，则再置前一次。该约 1 秒窗口是有意限制的防回弹；它不用于掩盖持续失败，若多次点击仍回弹，应依据 `%TEMP%\dsh-notify-focus.log` 中的 `guard`/`guard-done` 行与前台监控继续定位。用户界面仍没有可见提示，helper 的其他异常仍由既有 `catch` 吞掉。
 - 最终结论以重启后的受控真机复测为准；离线通过不等同于用户桌面已验收。

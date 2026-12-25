@@ -227,12 +227,21 @@ namespace DshNotifyCards
                 {
                     // Closing the helper window immediately after focusing DSH
                     // can let the window underneath (often Edge) reclaim the
-                    // foreground. Re-check once after the close has settled.
-                    Thread.Sleep(160);
-                    if (!IsWindow(found)) return;
-                    if (GetForegroundWindow() == found) return;
-                    ForceForeground(found);
-                    LogFocus("guard owners=" + knownOwners + " check=1"
+                    // foreground after a short delay. Re-check for about one
+                    // second and undo each delayed take-back.
+                    int[] delays = { 120, 160, 200, 240, 300 };
+                    int reasserted = 0;
+                    for (int i = 0; i < delays.Length; i++)
+                    {
+                        Thread.Sleep(delays[i]);
+                        if (!IsWindow(found)) return;
+                        if (GetForegroundWindow() == found) continue;
+                        ForceForeground(found);
+                        reasserted++;
+                        LogFocus("guard owners=" + knownOwners + " check=" + (i + 1)
+                            + " foreground=" + (GetForegroundWindow() == found));
+                    }
+                    LogFocus("guard-done owners=" + knownOwners + " reasserts=" + reasserted
                         + " foreground=" + (GetForegroundWindow() == found));
                 }
                 catch { }
