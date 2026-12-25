@@ -171,6 +171,34 @@ public static class NativeContractProbe
             candidates.Add(new IntPtr(0x202));
             Check("multiple candidates never guess a window", (IntPtr)select.Invoke(null, new object[] { candidates }) == IntPtr.Zero);
         }
+
+        MethodInfo hiddenPolicy = nativeType.GetMethod("IsHiddenRestoreCandidate", BindingFlags.Static | BindingFlags.NonPublic);
+        Check("Hidden restore policy exists", hiddenPolicy != null);
+        if (hiddenPolicy != null)
+        {
+            Check("hidden unowned titled Chrome_WidgetWin_1 is restorable", (bool)hiddenPolicy.Invoke(null, new object[] { false, false, "DeepSeek Harness", false, "Chrome_WidgetWin_1" }));
+            Check("visible main window is not a hidden restore candidate", !(bool)hiddenPolicy.Invoke(null, new object[] { true, false, "DeepSeek Harness", false, "Chrome_WidgetWin_1" }));
+            Check("hidden non-DSH class is not restorable", !(bool)hiddenPolicy.Invoke(null, new object[] { false, false, "DeepSeek Harness", false, "Chrome_WidgetWin_0" }));
+            Check("hidden empty class is not restorable", !(bool)hiddenPolicy.Invoke(null, new object[] { false, false, "DeepSeek Harness", false, "" }));
+            Check("hidden empty title is not restorable", !(bool)hiddenPolicy.Invoke(null, new object[] { false, false, "", false, "Chrome_WidgetWin_1" }));
+            Check("hidden owned window is not restorable", !(bool)hiddenPolicy.Invoke(null, new object[] { false, true, "DeepSeek Harness", false, "Chrome_WidgetWin_1" }));
+            Check("hidden tool window is not restorable", !(bool)hiddenPolicy.Invoke(null, new object[] { false, false, "DeepSeek Harness", true, "Chrome_WidgetWin_1" }));
+        }
+
+        MethodInfo selectWindow = nativeType.GetMethod("SelectFocusWindow", BindingFlags.Static | BindingFlags.NonPublic);
+        Check("Focus window selection policy exists", selectWindow != null);
+        if (selectWindow != null)
+        {
+            List<IntPtr> visibleOne = new List<IntPtr> { new IntPtr(0x301) };
+            List<IntPtr> visibleTwo = new List<IntPtr> { new IntPtr(0x301), new IntPtr(0x302) };
+            List<IntPtr> hiddenOne = new List<IntPtr> { new IntPtr(0x401) };
+            List<IntPtr> hiddenTwo = new List<IntPtr> { new IntPtr(0x401), new IntPtr(0x402) };
+            Check("one visible window wins over hidden fallback", (IntPtr)selectWindow.Invoke(null, new object[] { visibleOne, hiddenOne }) == new IntPtr(0x301));
+            Check("multiple visible windows never guess via hidden fallback", (IntPtr)selectWindow.Invoke(null, new object[] { visibleTwo, hiddenOne }) == IntPtr.Zero);
+            Check("no visible window chooses one hidden main window", (IntPtr)selectWindow.Invoke(null, new object[] { new List<IntPtr>(), hiddenOne }) == new IntPtr(0x401));
+            Check("multiple hidden windows never guess", (IntPtr)selectWindow.Invoke(null, new object[] { null, hiddenTwo }) == IntPtr.Zero);
+            Check("null candidate lists choose no window", (IntPtr)selectWindow.Invoke(null, new object[] { null, null }) == IntPtr.Zero);
+        }
     }
 
     static void Geometry()

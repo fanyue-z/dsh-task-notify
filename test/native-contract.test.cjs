@@ -26,7 +26,7 @@ test('native focus source enumerates top-level windows instead of trusting MainW
   // incident was a transient titleless window. Keep the OS-level enumeration
   // contract explicit so a later refactor cannot silently reintroduce it.
   assert.doesNotMatch(source, /\.\s*MainWindowHandle\b/)
-  for (const api of ['EnumWindows', 'GetWindowThreadProcessId', 'IsWindowVisible', 'GetWindow(', 'GetWindowLong', 'GetWindowTextLength', 'GetWindowText(']) {
+  for (const api of ['EnumWindows', 'GetWindowThreadProcessId', 'IsWindowVisible', 'GetWindow(', 'GetWindowLong', 'GetWindowTextLength', 'GetWindowText(', 'GetClassName', 'GetForegroundWindow', 'AttachThreadInput', 'BringWindowToTop']) {
     assert.ok(source.includes(api), 'helper must use ' + api)
   }
 })
@@ -51,7 +51,7 @@ test('native contract: stack stays in 1080p/768p work areas and every close path
     assert.equal(run.status, 0, 'native contract probe failed:\n' + (run.stderr || '') + '\n' + (run.stdout || ''))
     assert.match(run.stderr, /NATIVE_CONTRACT failures=0/)
     // R2 observations come from direct reflection calls to Primary, not OnCardClicked.
-    assert.equal((run.stderr.match(/^NATIVE_CONTRACT PASS /gm) || []).length, 162, run.stderr)
+    assert.equal((run.stderr.match(/^NATIVE_CONTRACT PASS /gm) || []).length, 176, run.stderr)
     const events = run.stdout.split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line))
     assert.deepEqual(events.map(e => [e.event, e.id, e.owner, e.sessionId, e.demo]), [
       ['primary', 'res-primary', 'probe-click', 'probe-session', false],

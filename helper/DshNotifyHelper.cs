@@ -25,11 +25,16 @@ namespace DshNotifyCards
         [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
         [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
         [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetClassName(IntPtr hWnd, StringBuilder className, int capacity);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowLongW")]
         static extern int GetWindowLong(IntPtr hWnd, int index);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -54,6 +59,38 @@ namespace DshNotifyCards
             return candidates != null && candidates.Count == 1 ? candidates[0] : IntPtr.Zero;
         }
 
+        // When DSH is hidden to the tray its Electron main window is still a
+        // top-level Chrome_WidgetWin_1 window, merely invisible. Keep that
+        // distinct from a visible candidate so SelectFocusWindow can restore
+        // it without ever guessing between several visible windows.
+        internal static bool IsHiddenRestoreCandidate(bool visible, bool hasOwner, string title, bool toolWindow, string className)
+        {
+            return !visible && !hasOwner && !toolWindow && !string.IsNullOrWhiteSpace(title)
+                && string.Equals(className, "Chrome_WidgetWin_1", StringComparison.Ordinal);
+        }
+
+        internal static IntPtr SelectFocusWindow(IList<IntPtr> visible, IList<IntPtr> hidden)
+        {
+            if (visible != null && visible.Count > 0) return SelectSoleCandidate(visible);
+            return SelectSoleCandidate(hidden);
+        }
+
+        static string WindowTitle(IntPtr hWnd)
+        {
+            int length = GetWindowTextLength(hWnd);
+            if (length <= 0) return "";
+            StringBuilder text = new StringBuilder(length + 1);
+            int copied = GetWindowText(hWnd, text, text.Capacity);
+            return copied > 0 ? text.ToString() : "";
+        }
+
+        static string WindowClass(IntPtr hWnd)
+        {
+            StringBuilder value = new StringBuilder(256);
+            int copied = GetClassName(hWnd, value, value.Capacity);
+            return copied > 0 ? value.ToString(0, copied) : "";
+        }
+
         static bool IsFocusCandidateWindow(IntPtr hWnd)
         {
             const uint GW_OWNER = 4;
@@ -62,18 +99,32 @@ namespace DshNotifyCards
             bool visible = IsWindowVisible(hWnd);
             bool hasOwner = GetWindow(hWnd, GW_OWNER) != IntPtr.Zero;
             bool toolWindow = (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
-            string title = "";
-            if (visible && !hasOwner && !toolWindow)
-            {
-                int length = GetWindowTextLength(hWnd);
-                if (length > 0)
-                {
-                    StringBuilder text = new StringBuilder(length + 1);
-                    int copied = GetWindowText(hWnd, text, text.Capacity);
-                    if (copied > 0) title = text.ToString();
-                }
-            }
+            string title = visible && !hasOwner && !toolWindow ? WindowTitle(hWnd) : "";
             return IsFocusCandidate(visible, hasOwner, title, toolWindow);
+        }
+
+        static bool IsHiddenRestoreWindow(IntPtr hWnd)
+        {
+            const uint GW_OWNER = 4;
+            const int GWL_EXSTYLE = -20;
+            const int WS_EX_TOOLWINDOW = 0x80;
+            bool visible = IsWindowVisible(hWnd);
+            bool hasOwner = GetWindow(hWnd, GW_OWNER) != IntPtr.Zero;
+            bool toolWindow = (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
+            if (visible || hasOwner || toolWindow) return false;
+            return IsHiddenRestoreCandidate(false, hasOwner, WindowTitle(hWnd), toolWindow, WindowClass(hWnd));
+        }
+
+        static void LogFocus(string message)
+        {
+            try
+            {
+                string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "dsh-notify-focus.log");
+                FileInfo info = new FileInfo(path);
+                if (info.Exists && info.Length > 1024 * 1024) File.Delete(path);
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
         }
 
         public static void FocusDsh(int knownOwners)
@@ -88,7 +139,7 @@ namespace DshNotifyCards
                 // (the renderer API exposes no window identity), so it must
                 // not guess by focusing the first process window. The owner
                 // renderer still focuses its own window before opening.
-                if (knownOwners > 1) return;
+                if (knownOwners > 1) { LogFocus("skip owners=" + knownOwners); return; }
                 HashSet<uint> dshProcesses = new HashSet<uint>();
                 Process[] list = Process.GetProcessesByName("DeepSeek Harness");
                 try
@@ -102,21 +153,59 @@ namespace DshNotifyCards
                 {
                     for (int i = 0; i < list.Length; i++) { try { list[i].Dispose(); } catch { } }
                 }
-                if (dshProcesses.Count == 0) return;
+                if (dshProcesses.Count == 0) { LogFocus("no-process owners=" + knownOwners); return; }
                 List<IntPtr> candidates = new List<IntPtr>();
+                List<IntPtr> hidden = new List<IntPtr>();
                 EnumWindowsProc visit = delegate(IntPtr hWnd, IntPtr lParam)
                 {
                     uint processId;
                     GetWindowThreadProcessId(hWnd, out processId);
-                    if (dshProcesses.Contains(processId) && IsFocusCandidateWindow(hWnd)) candidates.Add(hWnd);
+                    if (!dshProcesses.Contains(processId)) return true;
+                    if (IsFocusCandidateWindow(hWnd)) candidates.Add(hWnd);
+                    else if (IsHiddenRestoreWindow(hWnd)) hidden.Add(hWnd);
                     return true;
                 };
                 if (!EnumWindows(visit, IntPtr.Zero)) return;
-                IntPtr found = SelectSoleCandidate(candidates);
-                if (found == IntPtr.Zero) return;
+                IntPtr found = SelectFocusWindow(candidates, hidden);
+                if (found == IntPtr.Zero)
+                {
+                    LogFocus("no-candidate owners=" + knownOwners + " visible=" + candidates.Count + " hidden=" + hidden.Count);
+                    return;
+                }
+                bool wasVisible = IsWindowVisible(found);
                 ShowWindow(found, IsIconic(found) ? 9 : 5);
                 BringWindowToTop(found);
-                SetForegroundWindow(found);
+                bool foreground = SetForegroundWindow(found);
+                if (!foreground || GetForegroundWindow() != found)
+                {
+                    // A background/restored Electron window can be refused by
+                    // the foreground lock. Share the input queue briefly with
+                    // the current foreground thread, then retry while attached.
+                    uint foregroundPid;
+                    IntPtr foregroundWindow = GetForegroundWindow();
+                    uint foregroundThread = foregroundWindow == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foregroundWindow, out foregroundPid);
+                    uint targetPid;
+                    uint targetThread = GetWindowThreadProcessId(found, out targetPid);
+                    uint currentThread = GetCurrentThreadId();
+                    bool attachedForeground = false;
+                    bool attachedTarget = false;
+                    try
+                    {
+                        if (foregroundThread != 0 && foregroundThread != currentThread)
+                            attachedForeground = AttachThreadInput(currentThread, foregroundThread, true);
+                        if (targetThread != 0 && targetThread != currentThread && targetThread != foregroundThread)
+                            attachedTarget = AttachThreadInput(currentThread, targetThread, true);
+                        BringWindowToTop(found);
+                        SetForegroundWindow(found);
+                    }
+                    finally
+                    {
+                        if (attachedTarget) AttachThreadInput(currentThread, targetThread, false);
+                        if (attachedForeground) AttachThreadInput(currentThread, foregroundThread, false);
+                    }
+                }
+                LogFocus("owners=" + knownOwners + " visible=" + candidates.Count + " hidden=" + hidden.Count
+                    + " restored=" + (wasVisible ? "visible" : "hidden") + " foreground=" + (GetForegroundWindow() == found));
             }
             catch { }
         }

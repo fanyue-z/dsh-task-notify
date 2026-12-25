@@ -12,17 +12,17 @@
 
 ### R1：按窗口实际属性选择唯一置前目标
 
-`helper/DshNotifyHelper.cs:25-39` 增加 Win32 枚举/读取接口；`:47-77` 是候选规则：
+`helper/DshNotifyHelper.cs:25-40` 增加 Win32 枚举/读取/前台接口；`:52-116` 是候选规则：
 
 - 取 `Process.GetProcessesByName("DeepSeek Harness")` 的进程 ID 集合，不再读取任一 `.MainWindowHandle` 或第一个句柄。
 - `EnumWindows` 遍历顶层窗，`GetWindowThreadProcessId` 只保留属于上述 DSH 进程的窗。
-- `IsWindowVisible` 必须可见；`GetWindow(hwnd, GW_OWNER)` 必须为零（无 owner）；`WS_EX_TOOLWINDOW` 必须未设置；`GetWindowTextLength/GetWindowText` 读取的标题去空白后必须非空。
-- `IsFocusCandidate` 与 `SelectSoleCandidate` 为纯判定：列表为 null、零个或多个候选都返回零句柄，不按顺序、Z 序或“当前前台”猜测。
-- `FocusDsh`（`:79-122`）保留 `knownOwners > 1` 提前返回与测试专用 `FocusHook`；真实路径只有恰好一个候选时，才执行 `ShowWindow(SW_RESTORE/SW_SHOW)` → `BringWindowToTop` → `SetForegroundWindow`。最小化主窗可恢复；零/多候选直接返回。
+- 可见候选：`IsWindowVisible` 必须为真；`GetWindow(hwnd, GW_OWNER)` 必须为零（无 owner）；`WS_EX_TOOLWINDOW` 必须未设置；`GetWindowTextLength/GetWindowText` 读取的标题去空白后必须非空。
+- 隐藏回退：当且仅当没有任何可见候选时，允许一个隐藏、无 owner、非工具窗、标题非空且类名为 `Chrome_WidgetWin_1` 的 DSH 主窗。`IsHiddenRestoreCandidate` 与 `SelectFocusWindow` 为纯判定：可见候选优先且必须唯一；多个可见候选或多个隐藏候选都返回零句柄，不按顺序、Z 序或“当前前台”猜测；隐藏主窗仅在可见候选为零时作为唯一回退。
+- `FocusDsh`（`:130-211`）保留 `knownOwners > 1` 提前返回与测试专用 `FocusHook`；真实路径对唯一目标执行 `ShowWindow(SW_RESTORE/SW_SHOW)` → `BringWindowToTop` → `SetForegroundWindow`，并检查 `GetForegroundWindow()` 是否为该目标；若仍被前台锁拒绝，则通过 `AttachThreadInput` 与当前前台线程/目标线程临时共享输入队列后重试并解绑。最小化主窗与隐藏到托盘的主窗均可恢复；零/多候选直接返回。每次调用都会向 `%TEMP%\dsh-notify-focus.log` 追加一行诊断（owner 数、可见/隐藏候选数、恢复来源、最终前台是否成功），不含窗口标题或会话内容。
 
 ### R2：在卡片仍登记、仍存活时发出置前请求
 
-真实点击入口 `CardWindow.OnCardClicked`（`helper/DshNotifyHelper.cs:285-292`）先设置 `e.Handled`；若尚未 `Leaving`，则置 `Leaving = true`、停止 `timer`，然后同步调用 `Controller.Primary(this)`。`Primary`（`:970-992`）的顺序为：
+真实点击入口 `CardWindow.OnCardClicked`（`helper/DshNotifyHelper.cs:374-383`）先设置 `e.Handled`；若尚未 `Leaving`，则置 `Leaving = true`、停止 `timer`，然后同步调用 `Controller.Primary(this)`。`Primary`（`:1059-1084`）的顺序为：
 
 1. `Emit("primary", id, cw.Spec)`：先发出带类型、id、owner、sessionId 的事件；renderer 的打开动作是本次点击的唯一导航路径。
 2. 对非演示卡，用当前仍在 `cards` 中的卡计算不同 owner：以被点卡的 owner 起始，跳过被点卡自身（否则单卡会把自己误计成两个 owner），并入其他仍在册卡的不同 owner；然后调用 `Native.FocusDsh(owners.Count)`。
@@ -45,19 +45,19 @@ node --test test/native-contract.test.cjs
 ```
 
 - engine/host/model/package：18 项通过，0 失败（其中含四个固定种子模型与两次真实 `npm pack` 校验）。
-- native-contract：2 项通过，0 失败。第一项为源码契约，防回退到 `Process.MainWindowHandle` 并核对实际枚举 API；第二项编译隔离 WPF 探针、加载新 EXE，输出 **162 条 PASS、0 条 FAIL**，核对原有布局/资源释放/owner 行为与本次新增判定。R2 的顺序观察来自对 `Primary` 的直接反射调用，不是真实点击探针。
+- native-contract：2 项通过，0 失败。第一项为源码契约，防回退到 `Process.MainWindowHandle` 并核对实际枚举/前台 API；第二项编译隔离 WPF 探针、加载新 EXE，输出 **176 条 PASS、0 条 FAIL**，核对原有布局/资源释放/owner 行为与本次新增判定。R2 的顺序观察来自对 `Primary` 的直接反射调用，不是真实点击探针。
 - 新增判定：7 条纯候选规则（有效候选，以及隐藏、有 owner、空标题、空白标题、null 标题、工具窗拒绝）、4 条单一候选选择（null、零候选、唯一候选、多候选不猜）和 2 条策略方法存在性检查，共 13 条新增候选/选择 PASS。R2 的 10 条观察来自直接反射调用 `Primary`（不经过 `OnCardClicked`），分别覆盖“多 owner”和“单张非演示卡、owner 数为 1”：两条路径的 `FocusHook` 各记录 5 条，包括被直接调用的目标卡仍在 `cards`、仍在 `order`、`cleaned = false` 且 `Leaving = false`（这是绕过点击入口后的直接调用观察值）、窗口 Content 仍在、计时器仍启用（同为直接调用观察值）。真实点击入口的 `Leaving = true`、已停表状态见上文源码核对；本探针不测试该入口。演示卡仍不调用置前，双 owner 仍传入 2，单卡仍传入 1。
 - 旧实现反证：在修改 helper 前，以当时的隔离探针加载上一版 EXE。其后只修订了探针的注释、字段名与断言显示名，并把原来合并在一个布尔值里的 `cleaned`/`Leaving` 读取拆成两个字段，再以同一个 `&&` 条件断言；检查数量、触发条件和通过条件未变。native-contract 当时以退出码 1 失败：候选策略方法不存在，且直接调用 `Primary` 到达 `FocusHook` 时被点卡已经移除/清理（多 owner 与单卡路径的登记/顺序检查失败）；原有布局、清理、事件等检查继续通过。随后才修改源码并用 `helper/build.ps1` 构建。
-- 最终产物：`lib/desktop/DshNotifyHelper.exe`，SHA256 `982F634AD9E0045518C7C0CE73625DD3E79272A183925850BEF042CD2D7EE896`；源码 `helper/DshNotifyHelper.cs` SHA256 `B31EF03763A0B29EF6F786E8FB0F5220794655E509EB40464001DE01D9453AD1`。构建使用仓库脚本和系统 `csc.exe`；仅有既存的 `FocusHook` 仅经反射赋值、`pendingPulse` 未读取两条编译警告。F1/F2 修订只涉及本说明、README 与隔离探针/测试的注释、字段名和断言显示名（`cleaned`/`Leaving` 拆成两个只读字段，仍由同一断言作逻辑与），未改 helper 源码或 EXE；上述哈希保持不变，探针的 162 条 PASS 计数也未变。
+- 2026-12-25 托盘/隐藏主窗修复后的产物：`lib/desktop/DshNotifyHelper.exe`，SHA256 `17AAD1B0AF9BF49ACA62658F3E19DA8C6265396DA2960ECFC5ED2BEA9D1407C3`；源码 `helper/DshNotifyHelper.cs` SHA256 `9AE8DF3A4165419E18F36ED42A1D27F0D41ECC8667BF8CF5B2A5215AEB890D7E`。构建使用仓库脚本和系统 `csc.exe`；仅有既存的 `FocusHook` 仅经反射赋值、`pendingPulse` 未读取两条编译警告。
 
 ### 本轮未作为通过证据的验证
 
-- **真实前台点击/最小化恢复尚未用新 EXE 复测**。`FocusHook` 会提前返回，只证明调用时机与计数，不执行 Win32 枚举/置前；纯规则探针证明候选判定，但不证明当前桌面上的实际焦点结果。按队长要求，本轮没有新弹提醒卡、没有真实鼠标点击、没有停止或重启 DSH。
+- **隐藏主窗恢复已做一次真机验证（未弹提醒卡）**：2026-12-25 14:07:58 在用户授权下临时隐藏当前 DSH 主窗，再通过反射直接调用新 EXE 的 `FocusDsh(1)`；探针记录 `HIDDEN_OK` → `visible=True foreground=True`，进程退出 0，焦点日志记录 `visible=0 hidden=1 restored=hidden foreground=True`，并在 `finally` 中确认窗口可见且前台。该验证证明“隐藏到后台的主窗可被新 helper 恢复置前”，不替代真实卡片正文/按钮点击的端到端验收；`FocusHook` 仍会提前返回，纯规则探针也不执行 Win32 置前。
 - `test/native-click.test.cjs` 需要可见探针和真实鼠标输入；本轮明确未将其通过作为验收证据。不要用其现有历史结果替代新 EXE 的受控真机复测。
-- 实际桌面验收需在协调好的静默窗口期重启 DSH，让新 helper EXE 生效（已运行实例仍持有旧映像），再在隔离环境验证：单窗口未最小化/最小化主窗、两个 DSH 窗口、多个 owner、仅错误 owner 的动作以及会话切换。该步骤待队长协调，不应由自动化回归擅自触发。
+- 旧 helper 已在确认没有提醒卡窗口时停止，未重启 DSH；host 在下一张提醒到达时会自动启动新 EXE。真实卡片正文/按钮点击、多窗口/多 owner 以及会话切换仍以自然复现或另行授权的受控验收为准，自动化回归不应擅自触发。
 
 ## 已知限制
 
 - 多个可见 DSH 主窗口或多个提醒 owner 时，helper 故意不置前；能否成功聚焦取决于事件所属 renderer 的 `window.focus()`。这是安全的不猜测降级，不保证跨窗口的 OS 级置前。
-- `SetForegroundWindow` 的返回值与最终实际前台窗口没有检查；失败原因也没有用户可见提示，helper 的异常仍由既有 `catch` 吞掉。即“保留原卡、原因只写日志”的诊断加强（R3）本轮未实现，当前仍可能静默未置前。若真机确认仍有焦点锁定，应另立诊断增强任务，不应靠增加延时或重复点击掩盖。
+- 现已检查 `SetForegroundWindow` 返回值与最终实际前台窗口，并在被前台锁拒绝时使用 `AttachThreadInput` 回退一次；失败原因写入 `%TEMP%\dsh-notify-focus.log`，但用户界面仍没有可见提示，helper 的其他异常仍由既有 `catch` 吞掉。若真机确认仍有焦点锁定，应依据该日志继续定位，不应靠增加延时或重复点击掩盖。
 - 最终结论以重启后的受控真机复测为准；离线通过不等同于用户桌面已验收。
