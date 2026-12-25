@@ -2,6 +2,7 @@
 node_modules/
 dist/
 *.tgz
+helper/obj/
 
 # local runtime data / logs
 data/

@@ -1,8 +1,8 @@
 {
   "name": "dsh-notify-cards",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "icon": "./icon.svg",
-  "description": "Distinct reminder cards for DSH (任务提醒) — separate popups for ended turns, confirmations you need to handle, and failed runs, with optional Windows notifications and sound cues.",
+  "description": "Native Windows desktop reminder cards for DSH (任务提醒) — distinct top-most cards for ended turns, confirmations and failed runs that stay visible when DSH is minimised. Silent for already-read or focused sessions, with sound cues and 60-second folding.",
   "license": "MIT",
   "keywords": [
     "dsh",
@@ -34,12 +34,17 @@
   },
   "files": [
     "lib",
+    "helper/DshNotifyHelper.cs",
+    "helper/app.manifest",
+    "helper/build.ps1",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "README.md",
     "LICENSE",
     "assets/deepseek-harness.svg",
+    "assets/dsh-brand-wordmark.svg",
+    "assets/dsh-brand-wordmark.png",
     "docs/preview-cards.png"
   ],
   "dsh": {

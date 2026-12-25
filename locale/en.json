@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Task Notify",
-    "description": "Distinct in-app reminders for completed tasks, confirmations you need to handle, and failed runs, plus optional Windows notifications and sound cues. Settings live in Settings → General → Notifications."
+    "description": "Native Windows desktop reminder cards for ended turns, confirmations you need to handle, and failed runs — visible even when DSH is minimised, folding after 60 seconds and syncing with DSH's read state. Settings live in Settings → General → Notifications."
   }
 }

@@ -1,230 +1,171 @@
 # dsh-notify-cards · 任务提醒
 
-DeepSeek Harness（DSH）小插件：当对话任务结束、需要你确认、或运行出错时，用**三种一眼能区分的提醒卡**提示你；可选 Windows 系统通知和三种不同提示音。
+DeepSeek Harness（DSH）社区插件：对话运行结束、需要你确认或运行出错时，在 **Windows 桌面右下角**弹出原生提醒卡。提醒窗口不占用 DSH 布局，DSH 最小化或被其他应用遮住时仍然可见。
 
-> 非官方社区插件，与 DeepSeek 官方无关。提醒卡上的 DeepSeek Harness 鲸鱼标识仅用于说明提醒来自哪个应用。
+> 非官方插件，与 DeepSeek 官方无关。提醒卡上的 DeepSeek Harness 鲸鱼标识仅用于说明提醒来自哪个应用。
 
-**v0.2.3 修复**：提醒卡**不再因为打开/回到 DSH、在主界面点击或按键、或切换会话而自动消失**——这些操作只会把卡片折叠为紧凑条；只有你显式点「已读」/×/主操作，或后端清除、会话被删除时才移除。**v0.2.2 修复**：把离开/回到 DSH 时错误删除卡片的行为改为自动折叠。**v0.2.0 新增**：提醒卡出现 60 秒后自动折叠为紧凑条（也可手动折叠）；离开 DSH 后再回来时自动折叠；通用的插件待确认/处理中状态检测与只读适配器扩展口。
+## v0.3.0：原生桌面提醒卡
 
-## 三种提醒，三种 UI
+- **不再使用页面内浮层或系统 Toast**：提醒由独立的 WPF 辅助进程 `DshNotifyHelper.exe` 绘制，置顶、不抢焦点、不占任务栏；多张卡在桌面工作区右侧自下而上排列。
+- **三种提醒仍是三种一眼可分的 UI**（见下表），统一外框 360 × 208，品牌条为鲸鱼标 + “DeepSeek Harness”。
+- **60 秒后折叠**为 360 × 46 的紧凑条；紧凑条仍保留状态图标、会话名与主操作，可点击展开（重新计时 60 秒），也可直接关闭。
+- **去掉“已读”按钮**：提醒是否消失跟随你真实的阅读行为，而不是靠一个只关本地卡的按钮。
+- **真正的已读同步**：DSH 把会话标为已读（进入会话、手动标记已读等）后，该会话的运行结束/异常提醒自动收回。
+- **不打扰正在看的会话**：DSH 前台且正在查看该会话时不弹；DSH 最小化、被遮住或正在看别的会话时照常弹。
+- **点击卡片/主操作**会唤醒并切回 DSH 的对应会话，并记下这次提醒已处理，不会因为会话仍未读而再次弹出；**×** 只关掉这张卡，不改变 DSH 已读状态。
+- DSH 重启或页面刷新不会重放历史完成/异常提醒；仍在等待的确认（包括 AgentTeams 待审方案）会继续提醒。
 
-| 类型 | 触发时机 | 提醒卡样式 | 停留 |
+## 三种提醒
+
+| 类型 | 触发时机 | 视觉 | 主操作 |
 |---|---|---|---|
-| 运行结束 | 主对话一轮结束且非异常（DSH 公开记录只有 `failed` 布尔，无法区分正常完成与用户取消/中断，因此措辞保持中性，不声称「已完成」） | 绿色圆角浮层、圆形对勾徽章、底部「已读 / 查看会话」 | 不会自行倒计时消失；出现 60 秒后折叠成紧凑条；打开/回到 DSH、切换会话或在主界面点击/按键只会折叠；只有你点 ×/已读/查看会话，或后端清除/会话删除时才移除 |
-| 需要你确认 | DSH 核心的待处理交互（工具授权、提问、方案评审），或已注册适配器报告的待确认事项 | 琥珀色操作卡、顶部 3px 色条、「?」徽章呼吸光圈、「去确认」主按钮 | 不会自行倒计时消失；同样 60 秒后折叠（折叠条保留「去确认」）；打开/回到 DSH、切换会话或在主界面点击/按键只会折叠；直到你处理完、点 ×/已读，或后端信号消失后才移除；核心通道同一会话只保留一张 |
-| 运行异常 | 主对话一轮以错误结束（`turn/end` reason.kind = error） | 红色告警条、左侧粗红边、三角警告徽章、右上斜纹角标、入场抖动 | 不会自行倒计时消失；出现 60 秒后折叠成紧凑条；打开/回到 DSH、切换会话或在主界面点击/按键只会折叠；只有你点 ×/已读/查看原因，或后端清除/会话删除时才移除 |
+| 运行结束 | 主对话一轮结束且未报告失败（DSH 只公开 `failed` 布尔值，无法区分完成与取消，因此措辞中性） | 绿色圆角卡、圆形对勾徽章 | 查看会话 |
+| 需要确认 | DSH 核心待确认交互（工具授权、提问、方案评审），或适配器/AgentTeams 报告有事项等你处理 | 琥珀色卡、顶部色条、呼吸光圈 “?” 徽章 | 去确认 |
+| 运行异常 | 主对话一轮以 `error` 结束 | 红色告警卡、左粗红条、三角警告徽章、斜纹角标、入场抖动 | 查看原因 |
 
-三张卡的顶部都有一条低调的 **DeepSeek Harness 鲸鱼图标 + 名称** 品牌条，提醒来自 DSH 而不是别的应用。
-三张完整卡的外框尺寸统一为 **360 × 208**（窄窗口下仅宽度收缩，高度不变，内容不缩放），只通过颜色、徽章、边框和装饰区分类型。
-三类提醒都**不设倒计时消失**，折叠也不等于已读；只有点「已读」、×、主操作，或后端确认消失、被清除、会话被删除时才移除本地卡片。打开 DSH、回到 DSH、在主界面点击/按键或切换任何会话都只会把卡片折叠为紧凑条（若已折叠则保持折叠），不会删除。
+共同规则：
 
-![三类提醒卡预览：同样大小的三张卡，各自带「已读」按钮](docs/preview-cards.png)
+- 完成/异常提醒只对**后台或未读会话**弹出；当前前台且可见的会话不弹。
+- 启动/重连只静默建立基线，不补发历史完成/异常；正在等待的确认不算历史，会各提醒一次并在同一请求键下跨轮询去重。
+- 有核心待确认交互时不会重复弹适配器确认；确认消失后延迟的完成/异常才交付。
+- 只通知根对话，忽略 `origin === 'subagent'` 的子代理与团队成员会话。
+- 提醒关闭后不会自动重现；同一完成状态重复发布不会生成第二张卡，下一轮结束才会生成新提醒。
 
-补充行为：
+## 折叠与关闭
 
-- 三类提醒各有独立的声音音型；关闭「提示音」只会静音，不影响弹窗。
-- 每张卡底部都有一个 **「已读」** 按钮：点击后只关闭这张提醒（以及对应的系统通知），**不会打开会话，也不会改变 DSH 自己的已读/未读或待确认状态**。同一待确认请求在你处理前不会反复弹；若是新的待确认请求会重新提醒。
-- 点击卡片（或「查看结果 / 查看原因 / 去确认」）会跳回对应会话。
-- 只通知主对话，不通知内部子代理会话（`origin === 'subagent'`）。
-- 当前正在看该会话时，**应用内卡片仍然显示**；系统通知只在 DSH 不在前台或你正在看其他会话时才额外弹出，避免重复打扰。
-- 一轮结束如果正好卡在「待确认」上，完成提醒会等确认清除后再出，不会盖住确认卡。
-- 启动时或断线重连后只静默建立基线，不补发历史完成/异常提醒；但**仍在等待的待确认交互与已暂存待审批的团队方案不算历史**，基线时会各提醒一次（同一请求键/同一团队等待状态的卡片已在屏时不会重复弹）。
-- 提醒不会因为数量多而被自动挤掉；卡片较多时在右下角的提醒列内滚动查看，逐张处理后才会消失。
+- 卡片出现满 **60 秒**自动折叠为紧凑条（可在设置关闭自动折叠）。折叠不会删除卡，也不会把 DSH 会话标为已读。
+- 完整卡右上可手动折叠；手动折叠的卡在被手动展开前不会自动恢复。
+- 紧凑条点击展开，重新开始 60 秒计时；主操作和 × 独立响应。
+- × 关闭本地提醒：不跳转会话、不修改 DSH 已读或待确认状态，本次提醒不再重弹。
+- 主操作/点击卡片：打开对应会话（演示预览除外）；本次提醒标记为已处理，随后 DSH 的已读状态变化不再影响该提醒。
+- 切换 DSH 窗口（失焦/最小化）不会立即折叠或清除桌面卡；回到该窗口或点击其任意提醒时会话仍在的桌面卡折成紧凑条，不标已读也不清提醒。卡片只由计时器、手动操作、DSH 已读、后端撤销或 DSH 退出/插件停用来关闭。
 
-## 60 秒折叠（方案 A 紧凑条）
+## 导航与多窗口
 
-- 计时从**卡片出现**开始，三类卡（含待确认与团队待确认）都适用：60,000 ms 后自动收起为一条紧凑条。已被折叠的卡不会自动消失，系统通知也不受折叠影响。
-- 折叠条沿用 360 px 卡片宽度（窄视口自适应、不溢出），高度 **46 px**；一行内依次保留：**DeepSeek Harness 鲸标**、**类型图标徽章**、**状态词**（运行结束 / 需要确认 / 运行异常）、**会话名**（过长时省略号截断，完整名称在 title 中），以及该类型的**主操作**——运行结束「查看会话」、运行异常「查看原因」、需要确认「去确认」——再加展开按钮与 × 关闭按钮。窄于 330 px 时只收起次要的展开箭头，整条仍可点击展开发挥同样作用。
-- 三类仍可一眼区分：图标形状、状态词、主按钮配色、边框与圆角都不同，不只依赖颜色；浅色/深色跟随 DSH 主题变量，`prefers-reduced-motion` 下所有动画直切。
-- **整条点击或 Enter = 展开**（不会误触主操作）；主操作、展开、关闭按钮各自 `stopPropagation`，键盘 Enter 只作用于卡片自身，不吞掉内部按钮的按键。主操作与完整卡执行同一动作，关闭与「已读」相同：只关本地提醒，不动 DSH 状态。
-- **展开后重新计时 60 秒**；自动折叠、手动折叠后的卡都不保留计时器。
-- 完整卡右上新增**手动折叠**按钮：点击立即折叠，并**保持折叠**直到你手动展开；不会自动展开，也不会自动消失。
-- 折叠状态不持久化：刷新/重启后卡片按新出现处理，重新计时。
+- 点击真实提醒（正文或主操作）时，辅助进程在卡片窗口仍然存活、仍登记于布局时先请求把 DSH 置于前台，之后才关闭该卡并重排；演示卡只关闭自己的提醒，不唤醒或聚焦 DSH。
+- 置前目标不再取操作系统给出的单一“主窗口”句柄：辅助进程枚举 DSH 进程的可见、无 owner、有非空标题且非工具窗口的顶层窗，只有恰好一个候选时才恢复/置前它。没有候选、存在多个候选或多个提醒 owner 时，辅助进程不猜测窗口。
+- 卡片事件带有生成它的 renderer owner；Host 与 renderer 会核对 owner、运行代次与事件序号，只有对应窗口能消费该动作，并按事件携带的 `sessionId` 打开会话。同时打开浏览器 Web GUI 不会让浏览器消费原生桌面卡动作，也不会把其他 DSH 窗口的会话当成目标。
+- 导航修复不改变卡片尺寸、布局、按钮、文案、语言或 locale。离线契约与残余的真机验证项见 [docs/navigation.md](docs/navigation.md)。
 
-## 回到 / 使用 DSH 时自动折叠
+## 已读判定
 
-- **离开后再回来 / 打开 DSH**：卡片创建后发生过 `window` 失焦或 `document.visibilitychange → hidden`，之后重新 `focus` 或重新可见 → 当时屏幕上的**全部本地提醒卡**（含失焦期间新增的卡与预览卡）自动折叠为紧凑条，保留卡片和文字，并尽力 `close()` 对应系统通知。`prefers-reduced-motion` 下同步折叠，不等待动画。DSH 恢复窗口时可能重新显示某个会话（`retainedBy.mainView` 指向它），这不算你点进会话，不会因此移除该会话的提醒。
-- **不离开窗口也可以触发**：用户本来就在 DSH 里，例如提醒出现后点输入框、开始打字或点击提醒区域之外的 DSH 主界面（`pointerdown` / `keydown`，捕获阶段监听）→ 当时屏幕上的**全部本地提醒卡**自动折叠为紧凑条并关闭对应系统通知，同样不删除卡片。点击/按键若落在提醒卡内部（已读、×、主操作、折叠/展开等），不会触发全体折叠，仍按该按钮自己的动作处理。在设置里点击「预览」按钮时，该次 `pointerdown` 发生在卡片创建之前，因此不会把刚生成的新预览卡自己折叠。
-- 失焦期间卡片原地保留，折叠计时照常运行；被遮挡但未失焦不算离开。页面隐藏时暂停适配器轮询，重新可见或聚焦后立即补探。
-- **切换会话也不移除提醒**：无论你主动切到哪个会话（包括提醒所属的会话），卡片都只保留为折叠条；插件不再依据 `retainedBy.mainView` 判断你是否读过提醒，也不会在会话切换时移除卡片。只有显式点「已读」/×/主操作、后端清除或会话被删除才移除。
-- 折叠或移除**不标记已读、不改变 DSH 会话状态、不 resolve 待确认交互**，只影响本地提醒。
-- 被折叠或显式关闭的待确认（核心或适配器/团队）会记录已消化的请求键：同一信号不会被下一拍轮询、状态发布或完成门控立刻重新弹出；后端清除后再次进入等待、或出现新的请求键/新计划，才可再次提醒。手动点设置里的「预览」仍可随时看到预览卡。
-- 折叠完成后若仍有需要注意的状态（如待确认仍未处理），后台轮询会继续跟随，以便在信号变化或清卡时更新，但不会为该已消化信号重新弹卡。
+引擎订阅 DSH 的 `uiSession.sessionStatus` 与 `status.reading` 快照：
 
-交互原型见 [collapse-preview/index.html](../collapse-preview/index.html)（独立预览目录，不随插件打包；方案 A 紧凑条）。
+- 未读 = `manualUnread === true`，或 `completedTurn > readTurn`（`readTurn` 为空视为未读）。
+- 运行结束的轮次进入“未读”时弹完成/异常卡；该会话随后被 DSH 标为已读（`readTurn` 追上且非手动未读），对应该会话的完成/异常卡立即收回。
+- 已经读过才结束的轮次不弹；DSH 前台且 `focused` 的会话不弹，最小化/失焦的会话即使仍是当前查看会话也会弹。
+- 点击提醒后 renderer 把该会话本次提醒记作已处理，不依赖改 DSH 的已读记录。
+- 没有阅读记录字段的旧版 DSH 退回公开未读标记尽力判断。
 
-## 通用等待 / 待确认检测
+## 等待/待确认检测
 
-提醒插件用两条通道判断「这个会话是不是还在忙、是不是在等人处理」，两者都归一为同一张琥珀色确认卡，并参与完成/异常提醒的抑制判断。
+两条通道归一到同一张琥珀色确认卡：
 
-### 1. 核心通道（自动生效，优先级最高）
+1. **核心通道（自动）**：`ctx.uiSession.sessionStatus.pendingInteraction`。任何通过 `registerPendingInteraction` 接入的授权、提问、评审等都会自动提醒，无需注册。
+2. **只读适配器（显式接入）**：第三方插件用 `window.dshTaskNotify.registerWaitingAdapter(descriptor)` 注册同源只读 GET 路由。内置 `agent-teams` 走此通道，接口 `/plugins/dsh-agent-teams/state?session=<id>&summary=1`。
 
-`ctx.uiSession.sessionStatus.pendingInteraction` 是 DSH 自身的协议。**任何插件**只要通过核心的待处理交互（`registerPendingInteraction`、approval、user-questions 等，包括未来新增的 kind）让人等待，都会自动弹出确认卡，无需注册任何东西；未知的 kind 使用通用文案「需要你确认 / 有新的请求正在等你处理」，不会丢提醒。核心 pending 存在时：该会话不再被适配器轮询；适配器也不能在核心卡之外再弹第二张确认卡；核心优先级高于适配器与完成门控。
+适配器契约与语义沿用 v0.2：只允许同源相对 GET、禁止 body/自定义 headers；响应按流式字节上限（自定义适配器默认 64 KiB；内置 AgentTeams 快照上限 8 MiB，以容纳运行中团队的真实完整状态；超限立即取消并中止）与超时（默认 2500 ms）约束；首轮成功后用 ETag/If-None-Match 省流。`WaitingSignal.state`：
 
-### 2. 只读适配器（为私有状态的插件显式接入）
+- `needs-user`：同一 `requestKey` 只提醒一次，新 key 替换旧确认并重新提醒。
+- `busy`：处理中/团队运行中/暂停，抑制完成与异常。
+- `idle`：清适配器确认，允许完成/异常提醒。
+- `unknown`：不凭未知结果清已有卡。自定义适配器在 turn-end 判断中沿用历史 fail-open；内置 AgentTeams 的未知结果（超时、网络/5xx、超限、结构异常等）表示“无法确认已空闲”，未送达的完成/异常提醒保留待投递并继续探测，只有权威 `idle` 才释放，绝不把未知当成空闲。
 
-很多第三方插件把「等你确认 / 正在处理」存在自己的路由里。本插件提供 `WaitingSignal` 与声明式只读适配器注册表：内置的 `agent-teams` 就是普通一员（不再写死在引擎里），其他插件可显式注册自己的只读 GET 描述符。
+AgentTeams：`staged + awaiting_review`（或缺省评审态）→ `needs-user`；运行中任务/成员、`awaiting_feedback`、暂停或 `halted` → `busy`；无等待团队 → `idle`。状态快照中列出的团队/成员 id 会记为内部会话；成员行即使没有 `origin='subagent'` 标记或取其他值，也按 id 静默，子会话的嵌套子代理继续按 DSH 的 `origin` 静默。只对用户面向的顶层会话提醒；同名但不同 id 的普通会话不会被误判为成员。从未成功连接过且接口返回 404/410 时视为未安装，普通提醒照常；已安装后的不确定结果按上条保守等待，不用异常冒充空闲。
 
-```js
-const unregister = window.dshTaskNotify.registerWaitingAdapter({
-  id: 'my-plugin',                         // 2–32 位小写字母开头、含数字/连字符；不能是保留 id
-  endpoint: '/plugins/my-plugin/state',    // 同源相对路径，见下方限制
-  query: { session: '{sessionId}', view: 'summary' }, // 可省略，默认 { session: '{sessionId}' }
-  classify(body, ctx) {                    // 必填：把响应变成 WaitingSignal
-    // ctx = { sessionId, adapterId }；可先做严格 schema 校验，异常时返回 'unknown'
-    if (!body || !Array.isArray(body.items)) return 'unknown'
-    const waiting = body.items.find((it) => it.sessionId === ctx.sessionId && it.state === 'awaiting_user')
-    return waiting
-      ? { state: 'needs-user', requestKey: waiting.id, title: '文档修改等你确认', detail: waiting.summary }
-      : 'busy'                             // 或 'idle' / 'unknown'
-  },
-})
-```
-
-`window.dshTaskNotify` 为 `{ version: '0.2.3', registerWaitingAdapter }`，由本插件在渲染窗口里暴露，注册表按窗口（client 模块实例）隔离。`registerWaitingAdapter` 同步校验并在非法时抛错；成功时返回幂等的 `unregister()`，之后可重新注册同 id。请在插件脚本里调用；如果此刻全局对象还不存在（本插件未启用或尚未加载），由接入方自行延迟重试。
-
-**描述符契约**
-
-| 字段 | 必填 | 说明 |
-|---|---|---|
-| `id` | 是 | 适配器与确认卡标识，`^[a-z][a-z0-9-]{1,31}$`；保留 id：`core`、`team`、`agent-teams`；已注册的 id 不可重复 |
-| `endpoint` | 是 | 同源相对路径：以单个 `/` 开头，≤256 字符；**不允许**绝对 URL（`https://…`、`//…`）、`?`、`#`、`\`、`%`、空白/控制字符、`.`/`..` 路径段。引擎始终发 `GET`（`cache: 'no-store'`、`credentials: 'same-origin'`），不允许携带 body 或自定义 headers |
-| `query` | 否 | 对象（键 `^[A-Za-z][A-Za-z0-9_]{0,31}$`、值 string/number/boolean，≤12 项）或函数 `(sessionId) => object`；值里的 `{sessionId}` 占位符会替换为当前会话 id 并 URL 编码；省略时默认 `{ session: '{sessionId}' }` |
-| `method` | 否 | 若提供只接受 `'GET'`（大小写不敏感） |
-| `classify(body, ctx)` | 是 | 把（经 `select` 处理后的）响应体分类为 WaitingSignal；抛错、返回非法状态都按 `unknown` 处理。非 2xx、解析失败、超时同理 |
-| `select(body, ctx)` | 否 | classify 前的纯函数预处理（例如从大响应中挑出本会话子对象），抛错按 `unknown` |
-| `timeoutMs` | 否 | 默认 2500，夹取到 500–5000；超时中止请求并按 `unknown` 处理 |
-| `maxBytes` | 否 | 默认 64 KiB，夹取到 1 KiB–256 KiB；响应体按字节流式读取，实际读取字节数超过上限立即取消读取并中止请求、按 `unknown` 拒绝（不信任 `Content-Length` 声明）；非空且超限或非法（非纯十进制非负整数、超过安全上限）的 `Content-Length` 在读取响应体前直接按 `unknown` 拒绝；缺失（如 chunked）时依赖实际字节计数 |
-
-**WaitingSignal 与状态语义**
-
-```
-{ state, requestKey?, kind?, title?, detail?, osLabel?, eyebrow? }
-```
-
-- `state: 'needs-user'`：按 `requestKey`（缺省为固定键 `#needs-user`）在同一会话只弹一次「需要你确认」卡；新的 `requestKey` 会替换同会话同来源的旧确认卡并重新提醒。卡片默认用通用文案「有插件请求等你确认 / 已注册的插件状态显示有事项等待你处理，点击回到会话查看」，`classify` 可返回 `eyebrow`（≤40）、`title`（≤120）、`detail`（≤200）、`osLabel`（≤40）、`kind`（≤64）来定制；`requestKey` 最长 200 字符。主按钮始终是「去确认」，点击只打开会话。
-- `state: 'busy'`：处理中 / 团队运行中 / 暂停等内部进度，抑制完成与异常提醒。
-- `state: 'idle'`：正常空闲；清除该适配器在该会话的确认卡，之后结束/异常可正常提醒。
-- `state: 'unknown'`：fail-open——**不**抑制完成/异常，**不**清除已有卡；请求失败或响应校验不过都不会误把一轮结束/异常吞掉。分类器应把无法确认的响应（schema 不符、字段缺失、异常值）返回 `'unknown'`，而不是 `'idle'`/`'busy'`。
-
-`classify` 的返回值可以是状态字符串 `'needs-user' | 'busy' | 'idle' | 'unknown'`，也可以是带 `state` 的对象。`requestKey` 是「同一个等待对象」的身份：同一 key 持续存在不会重复通知；等待对象换成另一个 key（新计划、新审批）才会再次提醒。确认卡在该适配器信号消失（`idle`，或会话不再被关注/列表里消失）时自动清卡；持续等待则保留。
-
-**引擎的校验与省流**
-
-- 每个适配器+会话独立探测；只发 `GET`，首轮成功后缓存响应 `ETag`，后续轮询携带 `If-None-Match`，`304` 视为「状态未变」的成功结果：在同一「会话×适配器世代」且缓存信号有效时重放上一次已校验的 WaitingSignal，不重复解析/不重弹；回合结束或启动/重连的**门控读取不使用条件请求**，保证看到最新状态；核心待确认抢占、新回合、注销适配器或会话移除等使世代失效时会作废旧 validator 与缓存信号，下一次读取换取新 validator。每次成功接受一个已知等待信号（`idle`/`busy`/`needs-user`，含 `304` 重放）都会推进该「适配器×会话」的单调观测世代；轮询、完成门控与启动/重连基线在发请求时记录世代，返回时若已不是最新观测就丢弃整份响应并使旧 validator 失效——在途的旧 `idle`（200 或重放 `304`）不能冲掉较新的 `busy`/确认，旧 `busy` 也不能把较新的 `idle` 回滚或让已交付的完成卡住。
-- 响应使用标准 Fetch `response.body.getReader()` **分块流式读取**并按字节累计，超过 `maxBytes` 立即 `reader.cancel()` 并中止请求（AbortController），不再读剩余分块、也不调用 `response.text()`/`response.json()`；通过上限后才做 UTF-8 解码与 JSON 解析。`Content-Length` 先做严格校验并作为额外早期拒绝条件，但绝不用它代替实际字节计数。只有不带可读 `body` 的旧式响应对象才走 `text()/json()` 兼容回退，回退结果同样先校验字节上限。所有读取路径共享 `timeoutMs`；超时会中止请求并取消正在等待的 reader，按 `unknown` 处理。对非 2xx、非法/超限 `Content-Length` 或不支持流式读取的非空响应体，在早期拒绝时同样取消尚未读取的响应体并中止请求，不读取任何分块。
-- 单适配器单会话同时只有一个 in-flight 请求（合并，不叠加）；响应统一做超时、`maxBytes`、严格 `Content-Length` 校验与状态白名单校验。`timeoutMs`、`maxBytes` 夹取上限见上表。
-- 这是**显式 opt-in** 的适配器机制：没有任意路由扫描、没有包/源码扫描、没有对回复文字做猜测。既未接入核心待处理交互协议、也没有注册适配器的插件，本插件**无法自动识别**它是否在等人或在处理中。适配器不读取或修改第三方插件状态，只做只读 GET。
-
-### 内置适配器 `agent-teams`
-
-`agent-teams` 用上面的描述符声明：`endpoint: '/plugins/dsh-agent-teams/state'`、`query: { session: '{sessionId}', summary: '1' }`、`cardSource: 'team'`（保留旧版 `source: 'team'` 的卡片去重与 `dtn-team-confirm-<session>` 通知标签）、`timeoutMs: 2500`、`maxBytes: 128 KiB`。`classify` 对响应先做 schema 校验（必须是对象且含 `teams` 数组），否则 `unknown`。判定语义与 v0.1.6 一致：
-
-| AgentTeams 状态 | 提醒行为 |
-|---|---|
-| 团队运行中、成员工作中、任务未完成（`pending` / `claimed` / `in_progress`） | `busy`：不弹完成或异常提醒（内部进度） |
-| 队长修订计划（`staged` + `awaiting_feedback`） | `busy`：不弹提醒（仍在等队长修改） |
-| 团队已暂停（`runtimeControl.status` 为 `paused` / `pausing` / `resuming`），或 `halted` | `busy`：不弹提醒（用户主动暂停，不算结束或异常） |
-| 计划已暂存，`staged` + `awaiting_review`（缺省评审态） | `needs-user`：**弹琥珀色确认卡「团队方案待你确认」**，点击「去确认」回到会话审批；`requestKey = (teamId \|\| name) + '\|' + 评审态`，同一团队同一等待状态只提醒一次 |
-| 未归档团队均不满足上述条件 / 无团队 | `idle`：恢复正常通知：完成弹绿色卡，失败弹红色卡 |
-
-- 团队运行期间，DSH 自身的工具授权、提问、方案评审等待（`pendingInteraction`）仍然照常弹出琥珀色确认卡；这类确认走核心通道，不受团队过滤影响，也不会重复弹适配器卡。
-- 团队方案确认卡在**信号不再等待用户**（`idle`，或转为 `busy`；例如审批通过/要求修改后团队继续运行、方案被丢弃、团队停止运行等）后的下一次成功探测自动清卡，不会留下过期的「待确认」；持续 `needs-user` 时保留原卡。接口请求失败/超时/非法响应按 `unknown` 保留旧状态，不误清新卡。
-- 若未安装 AgentTeams 或接口返回 404/非 JSON/schema 不符，归为 `unknown`，全部**回退到普通三类提醒**，不会因为团队插件故障而漏提醒。
-- 子代理 / AgentTeams 成员会话仍被忽略（`origin === 'subagent'`），只由队长主会话给出最终完成或需要你确认的提醒。
-
-### 轮询调度
-
-保留 v0.1.6 的触发点（启动/重连基线、回合结束门控、会话 `running` 变化、核心 pending 变化），并新增适配器轮询（只对非 `subagent` 的根会话、且已启用提醒、宿主/引擎就绪、该会话当前没有核心 pending 时）：
-
-- **快速轮询 1.5 s**：会话 `running === true`；或某个适配器对它的最近已知状态是 `busy` / `needs-user`；或屏幕上还有它的适配器确认卡。
-- **低频发现 10 s**：最近 60 s 内有过活动（running 变化、回合结束门控、适配器 `needs-user`/`busy` 等）的根会话，在它不处于上面快速状态时，以 10 s 间隔探测一次，覆盖「对话回合已经结束之后，团队才进入 `staged` + `awaiting_review`」这类完成门控错过的窗口。窗口结束后若仍无 `busy`/`needs-user`/确认卡，就停止轮询，不空转；没有活动、没有卡、没有等待的会话不会被探测。
-- 页面隐藏（`document.hidden`）时暂停轮询计时；重新可见或重新聚焦时立刻补探到期会话（回到 DSH 后卡片折叠为紧凑条时也会立即补探）。仅失焦但页面仍可见时轮询不暂停。
-- 每适配器+会话同时至多一个 in-flight 请求；`running` 停止/会话移除/总开关关闭/核心 pending 出现时停止或暂不探测（核心优先）。
-- 失败退避：连续失败（含超时、网络错误、非 2xx、非法响应）后重试间隔 1.5 s → 3 s → 6 s → 12 s 封顶，成功或 `304` 后归零。常规的状态/会话列表发布（`refreshPolling`）可以让健康的 poller 采用当前节奏，但**不会缩短正在进行的失败退避**；只有该适配器该会话探测成功（或 `304`）或重新注册后，才恢复基础节奏。失败只影响该适配器该会话的节奏，不影响其他适配器/会话，也不会阻断完成/异常提醒（`unknown` fail-open）。连续失败达到 3 次时，该适配器对该会话的 `busy` / `needs-user` 旧状态不再可信，降级为 `unknown`：正在等待的延迟完成/异常立即按 fail-open 交付一次，快速轮询停止（若没有 `running` 或其他仍可信的等待则退回低频发现/停止）；之后恢复成功时按最新结果重新建立状态。**已弹出并正在展示的确认卡不会因降级或单次失败被清除**，仍只由明确空闲、会话移除等可信信号关闭。
-- 注销适配器或会话从 DSH 会话列表移除时，会清理该适配器/该会话的适配器状态、缓存 validator、已消化信号键并释放被它延迟的完成提醒；已排队的旧完成不会在会话重新出现后补弹。注销后以同一 id 重新注册视为新的集成生命周期：旧世代/旧 validator/旧已消化键不会继续压制提醒，同一个 `requestKey` 可以再次提醒。仅增加新适配器不会改动既有适配器状态。
-- 这些探测全部是本窗口内的只读 `GET`；不发送任何会改变插件、会话或待确认状态的请求。
+快速轮询 1.5 s 用于运行中、内置 AgentTeams 有待投递完成、已知忙/等待或屏幕上有确认卡的会话；最近 60 s 活跃过的根会话以 10 s 低频发现；窗口隐藏不再暂停轮询。失败退避 1.5→3→6→12 s。连续 3 次失败后把陈旧等待降级为 `unknown` 并释放待投递完成的兜底只保留给自定义适配器；内置 AgentTeams 不降级已知 `busy`/`needs-user`，也不因失败释放完成，按有界退避持续重试直至权威 `idle` 或信号撤销。已显示的确认卡仍由明确 idle 或撤销信号关闭。核心 pending 存在时不轮询该会话的适配器。
 
 ## 设置
 
-`设置 → 通用 → 通知`
+`设置 → 通用 → 通知`：
 
-- **任务提醒**：总开关（默认开）。
-- **同时发送系统通知**：默认开；首次可能需要点「允许系统通知」。权限被拒绝时卡片会有提示。
-- **提示音**：默认开。
-- **60 秒后自动折叠提醒卡**：默认开。关闭后：正在计时的卡取消折叠计时并保持展开；**已被自动折叠的卡恢复为完整卡**；之后出现的卡也不再自动折叠。手动折叠始终可用，手动折叠的卡保持折叠，不因开关关闭而展开。重新打开后，当前展开的卡获得新的 60 秒计时。
-- **预览三类提醒**：点「结束 / 待确认 / 异常」可分别预览样式、提示音，开启系统通知时还会发一条示例 Windows 通知。预览卡与真实提醒一样 60 秒折叠，但不会被计入待确认去重信号。
+- **任务提醒**：总开关，默认开；关闭会清掉正在显示的桌面卡并停止轮询。
+- **提示音**：默认开；三类提醒分别为不同音型，仅静音不影响弹窗。
+- **60 秒后自动折叠提醒卡**：默认开；关闭后新卡不自动折叠，已自动折叠的卡恢复为完整卡（手动折叠的保持折叠）。重新开启会给当前展开的卡重新计时。
+- **预览**：`运行结束 / 需要确认 / 运行异常` 会在桌面弹出一张对应样式的演示卡；演示卡主操作/关闭只操作提醒，不跳转 DSH 会话。
 
-偏好保存在 `localStorage` 的 `dsh-notify-cards.prefs.v1`；系统通知权限由 DSH/Electron 的 `Notification` 管理，不会绕过系统设置。
+偏好存于页面 `localStorage` 的 `dsh-notify-cards.prefs.v1`。
 
-## 安装与更新
+## 安装与运行要求
 
-- **npm（推荐）**：在 DSH 的插件管理里搜索或按包名安装 `dsh-notify-cards` 并启用。
-- **本地开发**：在 DSH 的插件管理里安装本地包并启用；修改 `lib/client.js` 后在 DSH 窗口按 `Ctrl+R` 重载即可生效。
-- **卸载**：在插件管理中移除 `dsh-notify-cards` 并重载。
+- **系统**：Windows 10/11，内置 .NET Framework 4.8（WPF/WinForms 所需程序集随系统提供）。
+- **DSH**：支持插件 Host/Client 两半的桌面版（开发验证版本 0.3.0-rc.x）。
+- **本地安装/更新**：把插件目录链接或复制到 DSH profile 的 `node_modules/dsh-notify-cards` 并在插件管理启用；更新后需**重启整个 DSH**，使新的 Host 路由和 `lib/index.js` 加载，不能只刷新页面。辅助进程路径为 `lib/desktop/DshNotifyHelper.exe`，Host 会在启用时自动启动它。
+- 本项目尚未发布到 npm；请勿安装 npm 上同名的第三方包。
 
 ## 验证
 
 ```powershell
-# 语法检查（client.js 是 web 平台的 __ModuleLoader__ 模块，不是 ESM）
 node --check lib/client.js
 node --check lib/index.js
-
-# 引擎行为单测（71 个场景，无需网络/浏览器，使用假时钟）
 node --test test/engine.test.cjs
-# 等价地也可直接 node test/engine.test.cjs
+node --test test/host.test.cjs
+node --test test/model.test.cjs
+node --test test/native-contract.test.cjs
+node --test test/native-click.test.cjs
+node --test test/package.test.cjs
+powershell -NoProfile -ExecutionPolicy Bypass -File helper/build.ps1
+npm pack --dry-run --json --ignore-scripts
 ```
 
-- 自动化测试覆盖：v0.1.6 原有 26 个场景全部保留；v2 新增 42 个场景（共 68 个）——24 个功能场景：三类卡 60 秒自动折叠（含 59,999/60,000 ms 边界）、折叠条内容/尺寸/CSS/无障碍/减少动效/窄屏、主操作与展开/关闭阻止冒泡并保持与完整卡同动作、手动折叠保持折叠、展开放弃旧计时并重置 60 秒、设置开关（默认开、持久化、关闭不折叠且自动折叠的卡恢复、手动折叠保留、重新开启重新计时）、关闭/已读/会话移除/引擎销毁清理计时器与系统通知、失焦→聚焦与 `visibilitychange` 自动收起（190 ms 淡出与减少动效直切、仅离开后返回才收起、失焦期间新卡一并收起、不标记已读/不改会话状态、`safeClose` 容错）、核心 `pendingInteraction` 最高优先级与通用文案、自定义非 AgentTeams 适配器注册/校验/非法描述符拒绝/分类/清卡、适配器 signal 缺失/超时/超大/畸形/unknown fail-open、ETag/304 省流与门控无条件读取、快速轮询/发现轮询/失败退避/合并 in-flight/隐藏暂停与可见补探/无活动不轮询、核心与适配器不重复弹、多会话隔离、同一请求键去重、新请求键再提醒、自动收起后同一信号不立即重弹而新计划可再提醒；以及 18 个复审修补回归场景：同页 iframe 失焦不算离开、`304` 重放与核心抢占/新回合/注销/会话移除后的世代失效、在途过期 `304` 被丢弃、注销仍 busy 的适配器后 fail-open 交付、会话移除清理状态与 validator 且空闲重现不轮询、移除时丢弃旧延迟异常、连续 3 次失败降级并交付延迟异常后转回发现轮询、unknown 不清展示中的确认卡、分块超大响应立即 cancel+abort 且从不调用 `text()/json()`、伪造小 `Content-Length` 仍按实际字节截断、8 种非法/超限 `Content-Length` 零读取拒绝并取消未读响应体+abort、跨分块 UTF-8 正确解码分类、停滞 reader 超时 cancel+abort 并按 `unknown` fail-open、注销适配器清理已消化键与 validator 且重新注册同一 id 后同一 `requestKey` 可再次提醒、常规状态发布会话列表刷新不缩短失败退避（验证 3 s 与 6 s 档）；以及 4 个“陈旧观测不覆盖新观测”回归场景：在途旧 `idle` 200 不释放较新 `busy` 门控的延迟完成且旧 validator 被作废、在途旧 `idle` 304 被丢弃且不重放旧确认、旧 `busy` 门控晚到不能回滚较新 `idle` 且完成只交付一次、启动/重连基线晚到的旧 `busy` 不能重启快速轮询或干扰较新 `idle`（4 个场景均已对照修复前代码确认会失败）。v0.2.1 新增 2 个场景：在主界面 `pointerdown` / `keydown` 自动收起全部本地卡（含预览、关闭系统通知、层内交互不误触、不改 DSH 已读/待确认状态、已消化确认不立即重弹、预览按钮的 pointerdown 先于新卡创建不吞卡）；`prefers-reduced-motion` 下键盘输入同步清卡且无计时器。v0.2.3 更新了返回/预览聚焦、会话切换、待确认适配器生命周期等场景：这些操作现在只折叠、不删除，需显式点「已读」/×/主操作才移除；总场景数 **71**，全部通过。
-- v0.2.0 于 2026-12-23 完成合并安装后的验收：`node --check lib/client.js` 通过，引擎行为单测 **68 场景全过**；在隔离 Edge/Chromium headless 契约宿主上对已安装目录跑完整 E2E，**20 用例 19 PASS / 0 FAIL / 1 SKIP、断言 95/95**，唯一 SKIP 为 `focus-return-headed`（headless 无真实焦点事件）。真实 DSH Desktop 0.3.0-rc.4 中按 `Ctrl+R` 后确认加载 0.2.0：设置页显示 4 个开关与三类预览，点击「结束」预览后卡片在真实墙钟 60 秒自动折叠为紧凑条（+67 秒时已折叠并可见）。真实焦点丢失→返回的自动收起、headed 动画、真实 Windows 系统通知/提示音与真实会话/AgentTeams 回调仍由引擎单测与隔离契约宿主覆盖，未在真实桌面完整手测。验收截图与集成记录保存在独立的本地验收目录，不随仓库发布。
-- v0.2.1 于 2026-12-24 修复：用户反馈「点进 DSH 聊天后运行结束卡仍留在桌面」。根因是原先仅在窗口失焦/隐藏后恢复才收起；用户一直在 DSH 窗口内点击会话或打字时不会触发。现在 `pointerdown` / `keydown`（提醒卡区域之外，捕获阶段监听）也会调用同一 `autoDismissAll()` 收起全部本地提醒并关闭对应系统通知，不改变 DSH 状态。`node --check lib/client.js` 通过，引擎行为单测 **70 场景全过**。真机复核（DSH 0.3.0-rc.4，`Ctrl+R` 加载 v0.2.1 后）：触发绿色「运行结束」预览卡，点击设置内空白处或按 `Tab` 键，卡片自动淡出消失且设置对话框保持打开。
-- v0.2.2 于 2026-12-24 修复用户反馈「打开 DSH 后提醒直接消失，而不是变小；我都没点进相关对话」。根因：v0.2.1 在失焦返回或 DSH 主界面任意 `pointerdown` / `keydown` 时调用 `autoDismissAll()`，约 190 ms 后直接从 DOM 与状态中删除全部卡片，把用户一直聚焦在 DSH 内的输入/点击当成了移除提醒的信号。现在 `collapseAllOnReturn()` 只把卡片折叠成紧凑条并保留；移除只发生在 DSH 已聚焦可见时，由 `retainedBy.mainView` 表示的**主动会话切换**进入对应会话、手动已读/×/主操作、清除或删除会话。打开 DSH 时恢复显示的会话不算切换；后台窗口先收到点击后收到 focus 的时序也会重新建立基线，避免之后的 `running:false` 状态发布被误判为切换。`node --check lib/client.js` 与 `node --test test/engine.test.cjs` 通过：**71 场景全过**（新增 1 个后台点击早于 focus 的回归场景；9 个旧 v2 收起测试改为断言「折叠保留」）。
-- v0.2.3 于 2026-12-24 按用户进一步澄清修复：「不管我打开 DSH 还是点开别的，再回来都是变成折叠提醒就行，不需要现在这种会自动消失」。根因：v0.2.2 虽然把返回/点击改为折叠，但仍保留 `retainedBy.mainView` / `activeView` 检测，当 DSH 已聚焦可见时切换会话（包括用户只是点左侧会话列表来回看）仍会把对应提醒卡自动移除。现在彻底删除 `dismissCardsForSession`、`activeView` / `syncActiveView` 这套自动移除逻辑：`onUserActivity`（提醒层外点击/按键）和 `onBecameVisible`（失焦/隐藏后返回）只调用 `collapseAllOnReturn()` 折叠；切换会话、DSH 恢复窗口、状态发布均不会删除卡片。移除仅由显式「已读」/×/主操作、后端清除或替换、会话删除触发。`node --check lib/client.js` 与 `node --test test/engine.test.cjs` 通过：**71 场景全过**（4 个旧 v2 场景改为验证「切换会话后保持折叠」并补充显式已读移除断言）。
+- `test/engine.test.cjs`（52 个场景，无浏览器依赖，使用假时钟与模拟 Host）：启动 reset/prefs、三类卡、聚焦抑制与最小化可见、DSH 已读同步收回、点击后不重弹、预览不跳转、核心待确认与 AgentTeams 待审、隐藏时轮询、Host 离线恢复、禁用清卡、去重与后续新轮次、延迟基线响应不复活已移除会话，以及 AgentTeams 大快照/超限/非法响应/真实超时/持续 5xx 保守等待、真正空闲后恰好一张 done/error、未安装 404 保持普通提醒、嵌套成员与同名不同 id 的回归。
+- `test/host.test.cjs`（11 个场景，真实 Host 路由与假辅助进程）：首卡只写一次、启动失败退避与恢复、真实客户端重试不打穿 Host 退避、多窗口 owner 隔离与点击/关闭/折叠路由、异步派生的失败/拒绝与退出时不留下新的 helper、stdout 分帧与异常输入、重复 show、过期 run/generation 与 owner 不匹配的事件不会复活或误路由。
+- `test/model.test.cjs`（4 个固定种子随机模型，虚拟时钟）：512 个会话/主窗/失焦/已读/操作轨迹（11361 步）验证状态机不变量；96 个待确认/焦点往返/新 key/取消场景（1700 步）；64 个公开自定义 waiting adapter 的等待/忙碌/空闲/焦点/操作/移除场景（1376 步）；64 个 AgentTeams 混合模型场景（512 步、76 次成员回合完成），随机交错运行/空闲快照、成员完成与失败、HTTP 503/恢复、焦点往返，验证成员永不单独出卡、运行中主会话不弹、最终只一张正确的 done/error 且不重复。
+- `test/native-contract.test.cjs`（2 项测试，不显示窗口、不注入鼠标/键盘）：源码契约确认置前不再取 `MainWindowHandle`，而是按进程枚举并筛选顶层窗口；隔离探针加载新构建的 EXE，核对 1080p/768p 布局、各关闭路径资源释放、事件 owner、置前候选筛选与单一候选规则（含隐藏、有 owner、空/空白标题、工具窗口及零/多候选），并核对演示卡不触发置前、单张非演示卡且只有 1 个 owner 时只请求一次置前，以及直接调用 `Primary` 时目标卡仍在 `cards`/`order`、`cleaned = false`、窗口 Content 仍在的置前/清理顺序。这里的 R2 观察是探针通过反射直接调用 `Primary` 所得，不经过真实点击入口 `CardWindow.OnCardClicked`；探针不弹卡、不点击、不执行 Win32 置前，`FocusHook` 中看到 `Leaving = false`、计时器启用只是绕过点击入口后的直接调用观察值，不能当作真实点击证据。真实点击入口的状态与探针边界见 [docs/navigation.md](docs/navigation.md)。探针共 162 条 PASS。
+- `test/native-click.test.cjs`（1 个隔离探针，8 次真实鼠标输入）：每次点击逐事件核对类型/id/owner/session/demo 与次数；点击正文/空白/主按钮/折叠条正文必须恰好触发对应 primary，折叠与展开必须真正改变可视状态且不触发操作，× 只触发 close。指针被外部移动或前台被夺时探针会失败，不会把不稳定输入当成通过；运行时需未锁定的静默桌面，会临时移动鼠标。
+- `test/package.test.cjs`（2 个打包检查）：对 `npm pack --dry-run --json --ignore-scripts` 断言只包含一个最新 EXE 和构建输入、不包含 `helper/obj` 或测试探针；并真实打包解包，核对 EXE 字节一致、发布包中的 Host bridge 可加载。
+- `helper/build.ps1` 用系统 `csc.exe` 重新编译辅助进程；产物提交在 `lib/desktop/DshNotifyHelper.exe`（C# 源码 `helper/DshNotifyHelper.cs`、清单 `helper/app.manifest`）。
+- 真机验收还需要在真实桌面验证三类原生窗口的显示、点击唤醒、最小化可见与已读收回；发布说明与最终交付会按实际结果记录。
 
 ## 结构
 
 | 文件 | 作用 |
 |---|---|
-| `lib/index.js` | Host 侧空壳，仅用于挂载 bundle |
-| `lib/client.js` | 全部实现：偏好、等待适配器注册表与内置 AgentTeams 适配器、轮询引擎、折叠/收起状态机、卡片与紧凑条、设置行、提示音、系统通知（v2 未新增 lib 文件，`package.json` 的 `files` 不变） |
-| `assets/deepseek-harness.svg` | 品牌图标源文件（DSH 内置 Web favicon 的鲸鱼标识） |
-| `icon.svg` | 插件市场/插件列表里的自绘铃铛图标 |
-| `locale/*.json` | 插件标题与描述（中/英） |
-| `test/engine.test.cjs` | 无浏览器依赖的引擎测试（内联抽取 `lib/client.js` 在模拟宿主中运行） |
+| `lib/index.js` | Host 插件：注册鉴权路由 `/plugins/dsh-notify-cards/command`（POST）与 `/plugins/dsh-notify-cards/actions`（GET），启动/回收 WPF 辅助进程，转发卡片事件给 renderer |
+| `lib/client.js` | Renderer 插件：设置行、提醒引擎、已读判定、等待适配器、Host 桥、声音与演示预览 |
+| `lib/desktop/DshNotifyHelper.exe` | 预编译原生桌面辅助进程 |
+| `helper/DshNotifyHelper.cs` | 辅助进程 C# 源码：WPF 窗口、三种卡片/紧凑条、点击/关闭、置顶定位 |
+| `helper/build.ps1` | 重新编译辅助进程；`helper/obj/` 仅是本机构建暂存，不随包发布 |
+| `assets/deepseek-harness.svg` | 品牌图标（与 DSH 前端 favicon 同源，仅作来源标识） |
+| `icon.svg` / `locale/*.json` | 插件图标与中英文标题/描述 |
+| `test/engine.test.cjs` | v0.3 引擎测试 |
+| `test/host.test.cjs` | Host 路由、辅助进程生命周期与多 owner 回归 |
+| `test/model.test.cjs` | 固定种子的虚拟时钟状态机与自定义 waiting adapter 回归 |
+| `test/native-contract.test.cjs` / `test/native-click.test.cjs` | 原生契约与真实鼠标命中回归 |
+| `test/package.test.cjs` | npm 打包内容回归 |
 | `cordis.patch.yml` | 将插件条目插入 Host profile |
-
-实现要点：
-
-- 通过 `shell.overlay` 槽渲染应用内提醒，通过 `settings.general.group.notifications.item` 槽插入设置行。
-- 引擎订阅 `uiSession.sessionStatus`、`status.reading.state`、`readingReady` 与会话列表。DSH 的公开 `completionUnread` 在用户正盯着会话时为 `false`，因此优先读取 Host 确认的阅读记录（`completedTurn` / `failed`，DSH 标为 `@internal`，已做存在性保护与旧版回退），并对 `running → false` 做延迟确认，避免把聚焦时的错误误报成「任务完成」。
-- 启动 / 重连后有 6 秒基线窗口：首次观察到的会话若已经是「结束未读」则视为启动前的历史，只登记不弹窗；基线内已经观察到运行态、之后结束的轮次，以及基线结束后的新完成仍正常提醒。
-- 系统通知标题/标签按类型区分（运行结束、授权、异常、团队/适配器确认），点击通知会关闭对应卡片并打开该会话；同轮次重复提醒使用按轮次区分的通知标签，不会互相覆盖。折叠或移除时同步尽力关闭对应句柄。
-- 折叠状态机（每张卡）：`expanded(计时中) → 60s → auto-collapsed(无计时)`；完整卡手动折叠 → `manual-collapsed(无计时，不自动展开)`；折叠条点击/Enter/展开按钮 → `expanded` 并重新计时 60s；`leaving` 为移除过渡态，只由显式「已读」/×/主操作、后端清除或替换、会话删除触发，切换会话不会进入该状态；移除/替换/销毁清掉 `collapseTimers`、`removeTimers` 并 `safeClose` 系统通知。开关关闭时 auto-collapsed 恢复为 expanded。
-- 离开与视图检测：模块级只注册一组 `blur`/`focus`/`visibilitychange` 监听，`away` 标记「离开过」；`away && 重新聚焦/可见` 时调用 `collapseAllOnReturn()` 只折叠；另有 `document` 捕获阶段的 `pointerdown`/`keydown` 监听，目标不在 `.dtn-layer` 内且有本地卡时同样只折叠。`currentViewedSessionId()` / `isViewingFocused()` 仅保留用于判断「当前正看着该会话」，避免额外发送重复的系统通知，不再参与移除卡片；引擎销毁时移除全部监听并清空所有计时器与 map。多标签页/多窗口各自运行一份引擎：应用内提醒与系统通知不跨渲染器去重，适配器注册表也按窗口隔离。
-- 等待检测：核心通道 `pendingInteraction` 与适配器通道统一成 `WaitingSignal`；`agent-teams` 从旧的内联 `classifyAgentTeams` 迁为内置描述符，保留 `halted/paused` 抑制、`staged + awaiting_review` 确认、`pending/claimed/in_progress` 与 working 成员视为 busy、`summary=1`、会话过滤、`timeoutMs=2500`、128 KiB 上限与 schema 校验。适配器响应按分块流式读取并在超限时立即取消/中止，`Content-Length` 严格校验，缺失或非法按 `unknown` fail-open；早期拒绝也会取消未读响应体并中止请求。适配器注销、会话移除会清理对应 adapter 信号、世代、validator 与已消化键（同一 id 重新注册是新生命周期）；常规状态/列表发布不会缩短正在进行的失败退避。连续 3 次失败会把该会话上陈旧的 busy/needs-user 降级为 unknown（fail-open）。每次接受一个已知等待信号都会推进该「适配器×会话」的观测世代；轮询、门控与基线在发请求时记录世代，返回时若已过期就丢弃整份响应并使旧 validator 失效，因此较慢的旧响应不能把较新的 busy 覆盖成 idle、把较新的 idle 覆盖回 busy，或让延迟的完成永远卡住。
 
 ## 已知限制
 
-- 异常判定依赖 DSH Host 对一轮结束给出的 `error` 结论；模型在回复文字里提到「出错」不会被当成运行异常。
-- DSH 公开契约只提供「该轮是否失败」的布尔值，无法区分正常完成与用户取消、阻塞、中断。因此绿色卡一律使用中性的「运行已结束」措辞，不声称任务已完成；需要区分取消与完成的场景需等待 DSH 上游暴露更细的结束原因。
-- 消息中途被用户取消、DSH 重启期间结束的历史轮次、或旧版没有阅读记录字段的 DSH，可能不提醒或只按公开未读标记尽力提醒。
-- 应用内提醒属于当前渲染窗口；关闭全部 DSH 窗口后不会凭空产生通知（系统通知同样需要 DSH 进程/渲染器仍在运行）。
-- 多个 DSH 窗口/标签页各自运行一份提醒引擎，应用内卡片与系统通知**不跨渲染器去重**（同一条提醒可能在每个窗口各出现一次）；引擎的存在依赖 `retainedBy.mainView`（主视图保持会话驻留），未公开该依赖时行为可能退化。适配器需在每个渲染窗口各自注册。
-- 文案为按 `navigator.language` 内置的中英双语，不读取 `locale/*.json`，新增语言需改 `lib/client.js`。
-- Windows 系统通知的实际样式和行为由操作系统与通知设置决定，第三方插件无法自定义系统通知的 UI；定制样式只存在于应用内卡片。
-- **通用检测不是万能的**：核心通道只覆盖真正接入 `pendingInteraction`（工具授权、提问、方案评审及未来同协议扩展）的插件；只在私有路由里维护等待/处理中状态、又没有用 `window.dshTaskNotify.registerWaitingAdapter` 注册适配器的插件无法被自动识别（本插件不做路由/包扫描或文本猜测）。`classify`/`select`/`query` 回调由接入插件提供并在当前渲染窗口执行，本插件不校验其内部逻辑，只校验描述符与分类结果；分类器把异常响应错报成 `idle`/`busy` 会带来误报或漏报，因此应在分类器内自行做 schema 校验并返回 `unknown`。
-- 适配器契约有意限制为同源相对路径的只读 GET，不支持 POST、自定义 headers、body 或跨源地址；需要认证或改由 POST 查询的插件需自行提供同源只读 GET 端点，或改接核心协议。适配器注册是窗口内的显式调用，不是自动发现；调用时全局尚未暴露需接入方自行重试。
-- 流式读取依赖标准 Fetch `Response.body.getReader()`；若宿主/被 polyfill 的 `fetch` 不提供可读流，则该次读取按 `unknown` fail-open（不产生提醒，也不误抑制完成/异常）。非法（非纯十进制非负整数或超出安全上限）或超过 `maxBytes` 的 `Content-Length` 一律在读取响应体前拒绝，并取消尚未读取的响应体、中止请求；缺失 `Content-Length`（如 chunked）时只依赖实际已读字节数。如果某个代理/运行环境会发出不合法或与传输编码不一致的 `Content-Length`，需要先修正该响应。`maxBytes` 上限按字节计（不是字符数），超过上限的分块不会被解析，检查完上限后才会解码 JSON。
-- 连续 3 次探测失败后会把该适配器对该会话的旧 `busy`/`needs-user` 视为不可信并交付被延迟的完成/异常：如果此时第三方插件实际上仍在处理或等待、只是接口持续不可达超过约 6 秒，可能提前看到一次完成/异常提醒（服务恢复后重新抑制）；这是为保证不因适配器故障而吞掉提醒所选的 fail-open 取舍。已显示的确认卡不受影响。
-- 被自动收起的待确认信号键只保存在当前渲染进程内存中（不持久化到磁盘/不改 DSH 状态）：刷新/新窗口后同一等待可能再次提醒一次；同一信号在窗口内持续存在期间不会因自动收起后的轮询或门控重弹，但**新请求键**会重新提醒。收起后后端若清除并再次进入等待且 key 相同，需等信号先消失再出现才会再次提醒。
-- 回 DSH 自动折叠：离开后返回要求「先失焦/隐藏再获得焦点/可见」；在 DSH 主界面（提醒卡区域之外）点击或按键、或切换到任意会话也会折叠。仅被其他窗口遮挡而没有失焦事件、又未在主界面点击/按键/切换会话时，不会折叠；点击提醒卡内部按钮只执行该卡动作，不触发全体折叠。隐藏期间暂停的适配器轮询会在恢复可见/聚焦时立即补探，因此失焦期间后台完成的回合可能在下一次状态发布/补探后才被识别为完成。折叠不是移除；提醒只由显式操作、后端清除或会话删除移除。
-- 轮询只跟随 `running`、最近 60 s 内忙过/等过、或已有适配器 `busy`/`needs-user`/确认卡的根会话：如果第三方插件在一轮结束 **60 秒之后**才进入等待，且此前没有任何 running/核心 pending 变化，发现轮询窗口已关闭，可能不会自动弹卡（直到下一次状态变化、重建基线或用户手动预览）；这是为避免空转轮询而做的取舍，可通过该插件主动触发核心 pending 或缩短等待出现时间规避。
-- 适配器探测依赖宿主页面可直接 `fetch` 同源路由且插件路由不要求额外权限/令牌；若接口返回 401/403/404 或非预期 schema，按 `unknown` fail-open（不会误抑制或清卡，但该适配器也不会产生提醒）。
-- AgentTeams 适配器依赖 `@nanmicoder/dsh-agent-teams` 的状态接口和字段（`phase`、`planReviewState`、`members`、`tasks`、`runtimeControl`、`halted`）。若第三方插件升级后改变这些字段或路由，分类会落到 `unknown`/`idle`，提醒回退到普通行为，需要同步更新内置 `agent-teams` 描述符的 `classify`。
-- 折叠状态不持久化；窄屏下折叠条仍保留全部文字按钮，极窄视口（<330 px）仅隐藏次要展开箭头（整条仍可展开），如果宽度不足以放下全部内容，会话名以省略号截断（完整名称在悬停 title 中）。
-- v0.2.0 已在真实 DSH 桌面窗口验证加载、设置 4 开关、预览及真实墙钟 60 秒自动折叠（+67 秒观察）；v0.2.2 在真实 DSH 0.3.0-rc.4 窗口中最小化再恢复主窗，确认「运行结束」预览卡折叠成紧凑条并保留；但「失焦后返回自动收起」的完整焦点链路仍以自动化（引擎与模拟宿主）证据为主，真实 Windows 系统通知/提示音、减少动效切换与多窗口不跨渲染器去重亦未手测。
+- 文案按 `navigator.language` 内置中英双语，不读取 `locale/*.json`。
+- DSH 的公开结束信息只有 `failed` 布尔值；取消、中断等场景仍以中性“运行已结束”呈现。
+- 旧版 DSH 缺少阅读记录字段时只能按公开未读信息尽力提醒。
+- 适配器只覆盖接入了核心 `pendingInteraction` 或显式注册的插件；仅在私有路由维护状态的插件需自行注册适配器。
+- 多个 DSH 窗口各自运行引擎，适配器需在各窗口注册；桌面辅助进程由 Host 单例托管。
+- 若 DSH 被强制结束而辅助进程残留，需要结束 `DshNotifyHelper.exe` 或重启系统；禁用插件/正常退出会清理。
+- 仅支持 Windows 桌面原生窗口。
 
-## 图标与许可
+## 许可与图标
 
-- 品牌图标取自 DSH 自带的 `dsh-web-frontend/dist/favicon.svg`，仅作「来自 DeepSeek Harness」的指示用途；DeepSeek、DeepSeek Harness 及其标识归其权利人所有。若再分发，请保留该归属说明并确认你有权使用该标识。
-- 其余代码以 MIT 许可提供，见 `LICENSE`。
+- 插件代码以 MIT 许可提供，见 `LICENSE`。
+- DeepSeek Harness 鲸鱼图标取自 DSH 自带前端 favicon，仅用于标识提醒来源；DeepSeek、DeepSeek Harness 及其标识归其权利人所有，再分发前请确认使用权。
+- 插件图标 `icon.svg` 的铃铛轮廓取自 [Lucide 的 `bell` 图标](https://lucide.dev/icons/bell)（`lucide-static` 1.96.0，ISC 许可，Copyright (c) 2026 Lucide Icons and Contributors）。本项目保留其两段路径几何并放大、适度加粗描边、重新着色为瓷白渐变，另加淡霜填充；靛蓝圆角底板、光感层、边缘高光与珊瑚色提醒点为原创设计，不包含 DeepSeek 官方商标。`docs/icon-preview.png` 是 `icon.svg` 的 512 × 512 透明背景渲染预览。
+- Lucide 的 ISC 许可要求随副本保留以下版权与许可声明：
+
+  ```text
+  ISC License
+
+  Copyright (c) 2026 Lucide Icons and Contributors
+
+  Permission to use, copy, modify, and/or distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+  SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
+  OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+  CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+  ```

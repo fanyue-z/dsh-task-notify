@@ -1,12 +1,86 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title desc">
+  <title id="title">DSH Notify Cards</title>
+  <desc id="desc">A porcelain-white notification bell with a coral alert dot on a deep indigo rounded tile.</desc>
+  <!-- dsh-notify-cards plugin icon: original design for this plugin.
+       Bell geometry: Lucide "bell" icon (lucide-static 1.96.0), ISC License,
+       Copyright (c) 2026 Lucide Icons and Contributors. Source and license: README.
+       Modifications: enlarged (scale 1.85), given a slightly heavier stroke and
+       re-coloured with a porcelain gradient, a soft frosted interior fill, a custom indigo tile, light layers,
+       rim highlight and coral notification badge. See README "许可与图标". -->
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#10b981"/>
-      <stop offset="1" stop-color="#0f766e"/>
+    <!-- Indigo tile: cobalt top-left falling to deep ink-indigo bottom-right. -->
+    <linearGradient id="plate" x1="7" y1="3" x2="57" y2="61" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4e56e6"/>
+      <stop offset=".46" stop-color="#3031c2"/>
+      <stop offset="1" stop-color="#15124c"/>
     </linearGradient>
+    <!-- Cool light from the upper-left. -->
+    <radialGradient id="sheen" cx="19" cy="7" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a8c4ff" stop-opacity=".34"/>
+      <stop offset=".42" stop-color="#8a9dff" stop-opacity=".10"/>
+      <stop offset="1" stop-color="#8a9dff" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Restrained violet glow in the lower-right corner. -->
+    <radialGradient id="aurora" cx="55" cy="59" r="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#b36bff" stop-opacity=".27"/>
+      <stop offset=".55" stop-color="#a855f7" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#a855f7" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Soft backlight that separates the bell from the plate. -->
+    <radialGradient id="aura" cx="31" cy="34" r="27" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#b9ccff" stop-opacity=".18"/>
+      <stop offset=".6" stop-color="#93b4ff" stop-opacity=".055"/>
+      <stop offset="1" stop-color="#93b4ff" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Glass-like edge highlight, brightest at the top of the tile. -->
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".52"/>
+      <stop offset=".4" stop-color="#ffffff" stop-opacity=".11"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity=".05"/>
+    </linearGradient>
+    <!-- Porcelain stroke. -->
+    <linearGradient id="porcelain" x1="31" y1="14" x2="31" y2="57" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".55" stop-color="#f5f8ff"/>
+      <stop offset="1" stop-color="#e6ecff"/>
+    </linearGradient>
+    <!-- Faint frosted fill inside the bell outline for extra volume. -->
+    <linearGradient id="frost" x1="31" y1="13.5" x2="31" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".17"/>
+      <stop offset=".55" stop-color="#dbe4ff" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#c7d4ff" stop-opacity=".02"/>
+    </linearGradient>
+    <!-- Warm, restrained halo behind the alert dot. -->
+    <radialGradient id="warm-halo" cx="47.5" cy="17.5" r="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff6b7a" stop-opacity=".40"/>
+      <stop offset=".55" stop-color="#ff6b7a" stop-opacity=".11"/>
+      <stop offset="1" stop-color="#ff6b7a" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="badge" cx="46.2" cy="16.2" r="5.6" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffae8a"/>
+      <stop offset=".45" stop-color="#ff6875"/>
+      <stop offset="1" stop-color="#f43f5e"/>
+    </radialGradient>
   </defs>
-  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#bg)"/>
-  <path d="M32 15c-7.2 0-12.4 5.4-12.4 12.6v7.2c0 2.9-1.2 5.2-3.2 7.3l-1.5 1.6c-.9 1-.2 2.6 1.2 2.6h31.8c1.4 0 2.1-1.6 1.2-2.6l-1.5-1.6c-2-2.1-3.2-4.4-3.2-7.3v-7.2C44.4 20.4 39.2 15 32 15z" fill="#fff"/>
-  <path d="M26.6 46.5a5.6 5.6 0 0 0 10.8 0z" fill="#fff"/>
-  <circle cx="45" cy="20" r="5.5" fill="#fbbf24" stroke="#0f766e" stroke-width="2"/>
+
+  <!-- Rounded tile: 58 units inside a 64-unit canvas, leaving a 3-unit transparent margin. -->
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#plate)"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#aurora)"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#sheen)"/>
+  <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#aura)"/>
+  <rect x="3.35" y="3.35" width="57.3" height="57.3" rx="13.65" fill="none" stroke="url(#rim)" stroke-width=".7"/>
+
+  <!-- Bell: Lucide geometry kept intact in its 24-unit space, then scaled and positioned. -->
+  <g transform="translate(9 13) scale(1.85)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="url(#frost)" d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>
+    <g stroke="url(#porcelain)" stroke-width="2.3">
+      <path d="M10.268 21a2 2 0 0 0 3.464 0"/>
+      <path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>
+    </g>
+  </g>
+
+  <!-- Alert dot: warm halo, crisp porcelain ring, coral-to-rose core. -->
+  <circle cx="47.5" cy="17.5" r="12" fill="url(#warm-halo)"/>
+  <circle cx="47.5" cy="17.5" r="5.6" fill="#ffffff"/>
+  <circle cx="47.5" cy="17.5" r="4.2" fill="url(#badge)"/>
 </svg>
