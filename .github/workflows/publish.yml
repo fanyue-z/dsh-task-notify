@@ -1,0 +1,53 @@
+name: Publish to npm
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-npm
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Check syntax and run tests
+        shell: pwsh
+        run: |
+          node --check lib/client.js
+          node --check lib/index.js
+          node --test test/engine.test.cjs test/host.test.cjs test/model.test.cjs test/native-contract.test.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish new version to npm
+        shell: pwsh
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $name = (node -p "require('./package.json').name").Trim()
+          $version = (node -p "require('./package.json').version").Trim()
+          $status = (node -e "fetch('https://registry.npmjs.org/' + process.argv[1] + '/' + process.argv[2]).then(r=>process.stdout.write(String(r.status)))" $name $version).Trim()
+          if ($status -eq '200') {
+            Write-Host "$name@$version is already on npm; nothing to publish."
+            exit 0
+          }
+          Write-Host "Publishing $name@$version"
+          npm publish --access public --provenance
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
