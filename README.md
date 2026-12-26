@@ -91,8 +91,11 @@ AgentTeams：`staged + awaiting_review`（或缺省评审态）→ `needs-user`�
 
 - **系统**：Windows 10/11，内置 .NET Framework 4.8（WPF/WinForms 所需程序集随系统提供）。
 - **DSH**：支持插件 Host/Client 两半的桌面版（开发验证版本 0.3.0-rc.x）。
-- **本地安装/更新**：把插件目录链接或复制到 DSH profile 的 `node_modules/dsh-notify-cards` 并在插件管理启用；更新后需**重启整个 DSH**，使新的 Host 路由和 `lib/index.js` 加载，不能只刷新页面。辅助进程路径为 `lib/desktop/DshNotifyHelper.exe`，Host 会在启用时自动启动它。
-- 本项目尚未发布到 npm；请勿安装 npm 上同名的第三方包。
+- **从 npm 安装/更新**（包名 `dsh-notify-cards`）：
+  ```sh
+  dsh plugin --profile desktop add dsh-notify-cards
+  ```
+- **本地安装/更新**：把插件目录链接或复制到 DSH profile 的 `node_modules/dsh-notify-cards` 并在插件管理启用；安装或更新后需**重启整个 DSH**，使新的 Host 路由和 `lib/index.js` 加载，不能只刷新页面。辅助进程路径为 `lib/desktop/DshNotifyHelper.exe`，Host 会在启用时自动启动它。
 
 ## 验证
 
